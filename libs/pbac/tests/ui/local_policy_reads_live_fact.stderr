@@ -1,0 +1,17 @@
+error[E0277]: `Lockout` is a live (`strong`) fact, so a `local` policy cannot read it
+  --> tests/ui/local_policy_reads_live_fact.rs:18:24
+   |
+18 | #[policy(fact(lockout: Lockout = subject))]
+   |                        ^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `CachedFact` is not implemented for `Lockout`
+  --> tests/ui/local_policy_reads_live_fact.rs:7:1
+   |
+ 7 | struct Lockout {
+   | ^^^^^^^^^^^^^^
+   = note: drop `local` from the policy, or relax the fact's consistency
+note: required by a bound in `assert_cached`
+  --> tests/ui/local_policy_reads_live_fact.rs:19:8
+   |
+19 | struct Open;
+   |        ^^^^ required by this bound in `assert_cached`

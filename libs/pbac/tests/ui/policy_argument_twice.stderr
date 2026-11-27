@@ -1,0 +1,5 @@
+error: this `policy` argument is given twice
+ --> tests/ui/policy_argument_twice.rs:7:10
+  |
+7 | #[policy(action = "b")]
+  |          ^^^^^^^^^^^^

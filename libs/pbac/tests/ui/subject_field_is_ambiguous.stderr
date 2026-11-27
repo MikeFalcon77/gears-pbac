@@ -1,0 +1,5 @@
+error: `Ambiguous` has a field named `subject`, which is ambiguous with the security-context key `subject`; rename the field
+  --> tests/ui/subject_field_is_ambiguous.rs:13:15
+   |
+13 | #[policy(fact(profile: Profile = subject))]
+   |               ^^^^^^^

@@ -1,0 +1,27 @@
+[package]
+name = "accounts"
+description = "Demo gear A: users, their roles and lockout; serves those facts and owns the open-session policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+accounts-sdk = { workspace = true }
+pbac = { workspace = true }
+pbac-runtime = { workspace = true }
+toolkit = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
+toolkit-security = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+inventory = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

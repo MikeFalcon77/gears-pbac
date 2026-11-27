@@ -1,0 +1,20 @@
+{
+  "gts.cf.pbac._.policy.v1~cf.accounts._.open_session.v1~": {
+    "instance": "gts.cf.pbac._.policy.v1~cf.accounts._.open_session.v1~cf.accounts._.default.v1",
+    "sha256": "d449f94f2dd02db492361eb55cabc8d5a645b1e036587a5f0c486c87d99dc68c",
+    "snapshot": {
+      "entrypoint": "decision",
+      "rego": "package accounts.open_session\n\nimport rego.v1\n\n# Owned by the accounts gear. Reads:\n#   input.facts.user     accounts.user_profile (cached, <= 30s)\n#   input.facts.lockout  accounts.user_lockout (always live)\n#\n# Allow-list: every condition must hold explicitly, so a missing or renamed\n# field denies instead of allowing.\n\nallowed if {\n\tinput.facts.lockout.locked == false\n\tinput.facts.user.tenant_id == input.subject.properties.tenant_id\n\tcount(input.facts.user.roles) > 0\n}\n\nreasons contains \"locked_out\" if not input.facts.lockout.locked == false\n\nreasons contains \"foreign_tenant\" if {\n\tnot input.facts.user.tenant_id == input.subject.properties.tenant_id\n}\n\nreasons contains \"no_role\" if not count(input.facts.user.roles) > 0\n\ndecision := {\"allow\": true, \"reasons\": []} if {\n\tallowed\n} else := {\"allow\": false, \"reasons\": reasons}\n",
+      "resource_version": 1
+    }
+  },
+  "gts.cf.pbac._.policy.v1~cf.models._.use_model.v1~": {
+    "instance": "gts.cf.pbac._.policy.v1~cf.models._.use_model.v1~cf.models._.default.v1",
+    "sha256": "72388578bdeb8e2b7f5dfccb927040c3af6da9ec8a0d7279a2b6e3563ab0114e",
+    "snapshot": {
+      "entrypoint": "decision",
+      "rego": "package models.use_model\n\nimport rego.v1\n\n# Owned by the models gear. Reads:\n#   input.facts.user   accounts.user_profile (owned by accounts, cached <= 30s)\n#   input.facts.model  models.model_card     (owned by models,   cached <= 60s)\n#\n# Allow-list: every condition must hold explicitly, so a missing or renamed\n# field denies instead of allowing.\n\nallowed if {\n\tinput.facts.model.enabled == true\n\tinput.facts.user.tenant_id == input.subject.properties.tenant_id\n\trole_allowed\n}\n\nrole_allowed if {\n\tsome role in input.facts.user.roles\n\trole in input.facts.model.allowed_roles\n}\n\nreasons contains \"model_disabled\" if not input.facts.model.enabled == true\n\nreasons contains \"foreign_tenant\" if {\n\tnot input.facts.user.tenant_id == input.subject.properties.tenant_id\n}\n\nreasons contains \"role_not_allowed\" if not role_allowed\n\ndecision := {\n\t\"allow\": true,\n\t\"max_output_tokens\": min([input.resource.properties.requested_tokens, input.facts.model.max_output_tokens]),\n} if {\n\tallowed\n} else := {\"allow\": false, \"reasons\": reasons}\n",
+      "resource_version": 1
+    }
+  }
+}

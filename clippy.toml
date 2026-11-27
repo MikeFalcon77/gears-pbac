@@ -1,0 +1,23 @@
+# Mirrors gears-rust/clippy.toml minus the SeaORM disallowed-methods (no ORM here).
+avoid-breaking-exported-api = false
+check-inconsistent-struct-field-initializers = true
+lint-commented-code = true
+
+type-complexity-threshold = 190
+cognitive-complexity-threshold = 20
+too-many-lines-threshold = 200
+
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
+
+single-char-binding-names-threshold = 4
+large-error-threshold = 128
+stack-size-threshold = 512000
+max-struct-bools = 2
+
+disallowed-types = [
+    { path = "std::collections::LinkedList", reason = "Use Vec instead - LinkedList has poor cache locality" },
+]
+
+# Product names used in doc comments.
+doc-valid-idents = ["SpiceDB", "OpenFGA", "AuthZEN", "OpenID", "ZedToken", "OAuth", "ETag", ".."]

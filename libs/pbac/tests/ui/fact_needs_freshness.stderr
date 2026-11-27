@@ -1,0 +1,5 @@
+error: a fact must say how fresh it has to be: `max_staleness = "30s"` (cacheable) or `strong` (always read live)
+ --> tests/ui/fact_needs_freshness.rs:6:8
+  |
+6 | struct Profile {
+  |        ^^^^^^^

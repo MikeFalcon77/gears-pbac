@@ -1,0 +1,20 @@
+[package]
+name = "models-sdk"
+description = "Public contract of the models gear: model ids, the model-card fact, the use-model policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+accounts-sdk = { workspace = true }
+pbac = { workspace = true }
+toolkit-gts = { workspace = true }
+gts = { workspace = true }
+schemars = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }

@@ -1,0 +1,5 @@
+error: `document_id` is neither `subject`, `tenant` nor a named field of `Read`
+  --> tests/ui/fact_key_must_exist.rs:17:26
+   |
+17 | #[policy(fact(doc: Doc = document_id))]
+   |                          ^^^^^^^^^^^

@@ -1,0 +1,679 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>gears-pbac architecture</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: one reading column for prose; full-width figures that scroll sideways on narrow screens. */
+:root {
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --ink: #18212d;
+  --muted: #5a6577;
+  --line: #c3ccd8;
+  --accent: #2c56c9;   /* push, return values */
+  --hot: #0e8459;      /* no I/O */
+  --io: #b0650a;       /* provider or registry I/O */
+  --err: #b3262f;
+  --c-sys: #4f6a8f;    /* system gears */
+  --c-acc: #0f7c83;    /* gear accounts */
+  --c-mod: #7246c4;    /* gear models */
+  --c-pbac: #9b3b6a;   /* gear pbac-runtime */
+  --c-chat: #2c56c9;   /* gear chat */
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0e131a; --surface: #161e28; --ink: #e2e8f0; --muted: #98a4b4; --line: #344254;
+    --accent: #7f9dff; --hot: #3fcb92; --io: #f0a43c; --err: #f06b6b;
+    --c-sys: #8fa9cf; --c-acc: #4cc4cc; --c-mod: #b293f0; --c-pbac: #e07fb0; --c-chat: #7f9dff;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0e131a; --surface: #161e28; --ink: #e2e8f0; --muted: #98a4b4; --line: #344254;
+  --accent: #7f9dff; --hot: #3fcb92; --io: #f0a43c; --err: #f06b6b;
+  --c-sys: #8fa9cf; --c-acc: #4cc4cc; --c-mod: #b293f0; --c-pbac: #e07fb0; --c-chat: #7f9dff;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.6 var(--sans);
+  padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.page { max-width: 1220px; margin: 0 auto; display: grid; gap: 44px; }
+header { display: grid; gap: 12px; max-width: 76ch; }
+.eyebrow { font: 500 12px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+h1 { font: 600 34px/1.15 var(--sans); margin: 0; text-wrap: balance; }
+h2 { font: 600 22px/1.25 var(--sans); margin: 0; text-wrap: balance; }
+h3 { font: 600 15px/1.3 var(--sans); margin: 0; }
+p { margin: 0; max-width: 76ch; }
+code { font: 13px var(--mono); }
+section { display: grid; gap: 16px; }
+.note { border: 1px solid var(--line); border-radius: 6px; background: var(--surface); padding: 10px 14px; font-size: 14px; color: var(--muted); max-width: 76ch; }
+.note strong { color: var(--ink); }
+
+figure { margin: 0; display: grid; gap: 10px; }
+.canvas { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 12px; }
+.canvas svg { display: block; width: 100%; min-width: 1000px; height: auto; }
+figcaption { color: var(--muted); font-size: 14px; max-width: 84ch; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.legend i { display: inline-block; width: 28px; border-top: 2px solid; }
+.legend b { display: inline-block; width: 14px; height: 14px; border: 2px solid; border-radius: 3px; }
+.legend .l-hot { border-color: var(--hot); }
+.legend .l-io { border-color: var(--io); border-top-style: dashed; }
+.legend .l-push { border-color: var(--accent); }
+.legend .l-plan { border-color: var(--muted); border-top-style: dotted; }
+.legend .k-sys { border-color: var(--c-sys); } .legend .k-acc { border-color: var(--c-acc); }
+.legend .k-mod { border-color: var(--c-mod); } .legend .k-pbac { border-color: var(--c-pbac); }
+.legend .k-chat { border-color: var(--c-chat); }
+
+/* SVG vocabulary, driven by the theme tokens */
+.box { fill: var(--surface); stroke: var(--line); stroke-width: 1.2; }
+.inner { fill: var(--bg); stroke: var(--line); stroke-width: 1; }
+.frame { fill: none; stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 6 5; }
+.gear { fill: var(--surface); stroke-width: 2; }
+.plate { stroke: none; }
+.g-sys { stroke: var(--c-sys); } .p-sys { fill: color-mix(in srgb, var(--c-sys) 16%, var(--surface)); }
+.g-acc { stroke: var(--c-acc); } .p-acc { fill: color-mix(in srgb, var(--c-acc) 16%, var(--surface)); }
+.g-mod { stroke: var(--c-mod); } .p-mod { fill: color-mix(in srgb, var(--c-mod) 16%, var(--surface)); }
+.g-pbac { stroke: var(--c-pbac); } .p-pbac { fill: color-mix(in srgb, var(--c-pbac) 14%, var(--surface)); }
+.g-chat { stroke: var(--c-chat); } .p-chat { fill: color-mix(in srgb, var(--c-chat) 14%, var(--surface)); }
+.planned { stroke-dasharray: 7 5; }
+.box-hot { fill: var(--surface); stroke: var(--hot); stroke-width: 1.8; }
+.box-io { fill: var(--surface); stroke: var(--io); stroke-width: 1.6; stroke-dasharray: 6 4; }
+.box-err { fill: color-mix(in srgb, var(--err) 10%, var(--surface)); stroke: var(--err); stroke-width: 1.3; }
+.wash-err { fill: color-mix(in srgb, var(--err) 12%, var(--surface)); stroke: none; }
+.seg { fill: var(--surface); stroke: var(--muted); stroke-width: 1; }
+.seg-new { fill: var(--surface); stroke: var(--accent); stroke-width: 1.4; }
+.seg-io { fill: var(--surface); stroke: var(--io); stroke-width: 1.4; }
+.t { fill: var(--ink); font: 12px var(--sans); }
+.tb { fill: var(--ink); font: 600 13px var(--sans); }
+.th { fill: var(--ink); font: 600 12.5px var(--sans); letter-spacing: .02em; }
+.tm { fill: var(--muted); font: 12px var(--sans); }
+.ts { fill: var(--muted); font: 11px var(--sans); }
+.mono { fill: var(--ink); font: 11.5px var(--mono); }
+.t-hot { fill: var(--hot); font: 600 12.5px var(--sans); }
+.t-io { fill: var(--io); font: 600 12.5px var(--sans); }
+.t-err { fill: var(--err); font: 600 12.5px var(--sans); }
+.t-acc { fill: var(--accent); font: 11.5px var(--sans); }
+.a { fill: none; stroke: var(--ink); stroke-width: 1.3; }
+.a-muted { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 4 4; }
+.a-plan { fill: none; stroke: var(--muted); stroke-width: 1.6; stroke-dasharray: 2 4; }
+.a-hot { fill: none; stroke: var(--hot); stroke-width: 2; }
+.a-io { fill: none; stroke: var(--io); stroke-width: 2; stroke-dasharray: 6 4; }
+.a-push { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+.a-err { fill: none; stroke: var(--err); stroke-width: 1.5; }
+.tick { stroke: var(--muted); stroke-width: 1; }
+.mk { fill: var(--ink); } .mk-muted { fill: var(--muted); } .mk-hot { fill: var(--hot); }
+.mk-io { fill: var(--io); } .mk-push { fill: var(--accent); } .mk-err { fill: var(--err); }
+
+.ifaces { display: grid; grid-template-columns: 1fr; gap: 16px; }
+.iface { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 16px 18px; display: grid; gap: 8px; }
+.iface .who { font-size: 13px; color: var(--muted); }
+.iface pre { margin: 0; overflow-x: auto; font: 12.5px/1.55 var(--mono); color: var(--ink); }
+.iface pre .c { color: var(--muted); }
+ol.steps { margin: 0; padding-left: 22px; display: grid; gap: 6px; max-width: 84ch; }
+ol.steps li::marker { font-family: var(--mono); color: var(--muted); }
+</style>
+
+</head><body>
+<div class="page">
+  <header>
+    <div class="eyebrow">gears-pbac · local policy decision point</div>
+    <h1>gears-pbac architecture</h1>
+    <p>Gears evaluate policies in-process. Policy contracts are Rust types in the owning gear's SDK. The operator pins GTS implementation IDs and digests in a manifest. Each process validates and swaps the complete set. Facts come from the gears that own them, each with an explicit freshness rule. Nothing on the decision path calls the network unless the code says <code>.await</code>.</p>
+    <div class="note"><strong>Names are examples.</strong> GTS ids (<code>gts.cf.pbac._.policy.v1~</code>), the planned event type (<code>entity_changed</code>) and Rust names (<code>PolicyV1</code>, <code>UseModelPolicyV1</code>, <code>PolicyChanges</code>) may change once agreed with the types-registry and event-broker owners.</div>
+  </header>
+
+  <section>
+    <h2>Gears and how they talk</h2>
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 1200 900" role="img" aria-label="SDK crates feed GTS declarations into types-registry. pbac-runtime reads policy implementations from types-registry with ETags and gets change notices, today from the demo and later from event-broker. accounts and models push and serve facts to the fact caches. chat calls check(..).await, which uses fresh cached facts and fetches only missing ones, and gets a Permit or a denial.">
+          <defs>
+            <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="a1m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-muted" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="a1h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-hot" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="a1i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-io" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="a1p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-push" d="M0,0 L10,5 L0,10 z"/></marker>
+          </defs>
+
+          <!-- SDK crates -->
+          <text class="ts" x="20" y="18">SDK crates: contracts, facts, default implementations, clients</text>
+          <rect class="box" x="20" y="28" width="370" height="92" rx="4"/>
+          <text class="tb" x="36" y="50">accounts-sdk</text>
+          <text class="t" x="36" y="72">facts: UserProfile, UserLockout</text>
+          <text class="t" x="36" y="90">contract: OpenSessionPolicyV1 + OpenSession</text>
+          <text class="t" x="36" y="108">default implementation: open_session.rego</text>
+          <rect class="box" x="415" y="28" width="370" height="92" rx="4"/>
+          <text class="tb" x="431" y="50">models-sdk</text>
+          <text class="t" x="431" y="72">fact: ModelCard</text>
+          <text class="t" x="431" y="90">contract: UseModelPolicyV1 + UseModel (local)</text>
+          <text class="t" x="431" y="108">default implementation: use_model.rego</text>
+          <rect class="box" x="810" y="28" width="370" height="92" rx="4"/>
+          <text class="tb" x="826" y="50">chat-sdk</text>
+          <text class="t" x="826" y="72">client: ChatClientV1</text>
+          <text class="t" x="826" y="90">chat depends on the SDKs above,</text>
+          <text class="t" x="826" y="108">never on the accounts or models gears</text>
+
+          <line class="a-muted" x1="205" y1="120" x2="205" y2="188" marker-end="url(#a1m)"/>
+          <line class="a-muted" x1="600" y1="120" x2="600" y2="188" marker-end="url(#a1m)"/>
+          <text class="ts" x="612" y="142">GTS declarations, seeded into types-registry at startup</text>
+
+          <!-- process -->
+          <rect class="frame" x="10" y="152" width="1180" height="736" rx="6"/>
+          <text class="ts" x="1176" y="172" text-anchor="end">one process · gears driven in HostRuntime order · no HTTP</text>
+
+          <!-- system gears -->
+          <rect class="gear g-sys" x="30" y="190" width="720" height="112" rx="5"/>
+          <rect class="plate p-sys" x="31" y="191" width="718" height="24" rx="4"/>
+          <text class="th" x="44" y="208">system gear · types-registry</text>
+          <text class="t" x="44" y="236">GTS store (in-memory SQLite in the demo)</text>
+          <text class="t" x="44" y="256">admission validates every document against its GTS schema</text>
+          <text class="mono" x="44" y="278">list_entities · batch_get_entities(If-None-Match) → Found | Unchanged | NotFound</text>
+
+          <rect class="gear g-sys planned" x="780" y="190" width="390" height="112" rx="5"/>
+          <rect class="plate p-sys" x="781" y="191" width="388" height="24" rx="4"/>
+          <text class="th" x="794" y="208">system gear · event-broker (planned)</text>
+          <text class="t" x="794" y="236">entity_changed from types-registry (planned)</text>
+          <text class="t" x="794" y="256">at-least-once delivery</text>
+          <text class="t" x="794" y="276">consumer keeps its position per partition</text>
+          <line class="a-plan" x1="750" y1="246" x2="778" y2="246" marker-end="url(#a1m)"/>
+
+          <!-- gear accounts -->
+          <rect class="gear g-acc" x="20" y="560" width="240" height="180" rx="5"/>
+          <rect class="plate p-acc" x="21" y="561" width="238" height="24" rx="4"/>
+          <text class="th" x="34" y="578">gear · accounts</text>
+          <text class="mono" x="34" y="606">AccountsService</text>
+          <text class="mono" x="34" y="624">FactSink&lt;UserProfile&gt;</text>
+          <text class="mono" x="34" y="648">ProfileProvider</text>
+          <text class="mono" x="34" y="690">LockoutProvider</text>
+          <text class="ts" x="34" y="722">UserStore: source, rev r1, r2, …</text>
+
+          <!-- gear models -->
+          <rect class="gear g-mod" x="20" y="752" width="240" height="118" rx="5"/>
+          <rect class="plate p-mod" x="21" y="753" width="238" height="24" rx="4"/>
+          <text class="th" x="34" y="770">gear · models</text>
+          <text class="mono" x="34" y="796">FactSink&lt;ModelCard&gt;</text>
+          <text class="mono" x="34" y="816">ModelCardProvider</text>
+          <text class="ts" x="34" y="842">Catalog: pushed into the cache at init</text>
+
+          <!-- gear pbac-runtime -->
+          <rect class="gear g-pbac" x="330" y="340" width="540" height="530" rx="5"/>
+          <rect class="plate p-pbac" x="331" y="341" width="538" height="24" rx="4"/>
+          <text class="th" x="344" y="358">gear · pbac-runtime</text>
+
+          <rect class="inner" x="350" y="380" width="240" height="122" rx="3"/>
+          <text class="tb" x="364" y="400">PolicySync</text>
+          <text class="mono" x="364" y="420">reconcile_all · refresh(id)</text>
+          <text class="t" x="364" y="440">ETag per instance</text>
+          <text class="t" x="364" y="458">compile once per content</text>
+          <text class="t" x="364" y="476">operator manifest pins SHA-256</text>
+          <text class="t" x="364" y="494">warm failure retains active set</text>
+
+          <rect class="inner" x="640" y="380" width="215" height="90" rx="3"/>
+          <text class="tb" x="652" y="400">PolicyChanges</text>
+          <text class="mono" x="652" y="420">notify(PolicyChange)</text>
+          <text class="t" x="652" y="440">position per (topic, partition)</text>
+          <text class="t" x="652" y="458">overflow → full reconcile</text>
+          <line class="a" x1="640" y1="425" x2="592" y2="425" marker-end="url(#a1)"/>
+          <text class="ts" x="616" y="417" text-anchor="middle">notice</text>
+
+          <rect class="inner" x="350" y="520" width="505" height="335" rx="3"/>
+          <text class="tb" x="364" y="540">PolicyRuntime</text>
+
+          <rect class="box" x="365" y="552" width="240" height="290" rx="3"/>
+          <text class="tb" x="378" y="572">FactRegistry</text>
+          <rect class="inner" x="375" y="585" width="220" height="50" rx="3"/>
+          <text class="mono" x="387" y="604">FactCache&lt;UserProfile&gt;</text>
+          <text class="ts" x="387" y="624">≤ 30s · revision floor · batch</text>
+          <rect class="inner" x="375" y="650" width="220" height="50" rx="3"/>
+          <text class="mono" x="387" y="669">FactCache&lt;UserLockout&gt;</text>
+          <text class="ts" x="387" y="689">strong: always read live</text>
+          <rect class="inner" x="375" y="740" width="220" height="50" rx="3"/>
+          <text class="mono" x="387" y="759">FactCache&lt;ModelCard&gt;</text>
+          <text class="ts" x="387" y="779">≤ 60s · push at init</text>
+
+          <rect class="box" x="618" y="552" width="227" height="98" rx="3"/>
+          <text class="tb" x="630" y="572">active implementations</text>
+          <text class="ts" x="630" y="590">one per contract · ArcSwap</text>
+          <text class="mono" x="630" y="612">use_model → strict.v1@v2</text>
+          <text class="mono" x="630" y="632">open_session → default.v1@v1</text>
+
+          <rect class="box" x="618" y="665" width="227" height="177" rx="3"/>
+          <text class="tb" x="630" y="685">evaluate</text>
+          <text class="t" x="630" y="707">precomputed fact plan</text>
+          <text class="t" x="630" y="725">resolve: cache or fetch</text>
+          <text class="t" x="630" y="743">Rego, toolkit-policy-evaluation</text>
+          <text class="t" x="630" y="761">5 ms budget · fail closed</text>
+          <text class="t" x="630" y="779">→ Verdict + Evidence</text>
+
+          <polyline class="a" points="470,502 470,528 737,528 737,550" marker-end="url(#a1)"/>
+          <text class="ts" x="605" y="517" text-anchor="middle">validate pins → swap set</text>
+
+          <!-- registry <-> sync -->
+          <line class="a-io" x1="470" y1="378" x2="470" y2="304" marker-end="url(#a1i)"/>
+          <text class="ts" x="480" y="326">reads with If-None-Match (ETag)</text>
+
+          <!-- broker -> changes (planned) -->
+          <polyline class="a-plan" points="975,302 975,322 748,322 748,378" marker-end="url(#a1m)"/>
+          <text class="ts" x="985" y="326">entity_changed → notify (planned)</text>
+
+          <!-- accounts / models <-> caches -->
+          <line class="a-push" x1="260" y1="606" x2="373" y2="606" marker-end="url(#a1p)"/>
+          <text class="t-acc" x="268" y="600">invalidate</text>
+          <line class="a-io" x1="375" y1="628" x2="262" y2="628" marker-end="url(#a1i)"/>
+          <text class="ts" x="268" y="642">fetch</text>
+          <line class="a-io" x1="375" y1="680" x2="262" y2="680" marker-end="url(#a1i)"/>
+          <text class="ts" x="268" y="694">live</text>
+          <line class="a-push" x1="260" y1="758" x2="373" y2="758" marker-end="url(#a1p)"/>
+          <text class="t-acc" x="268" y="752">push</text>
+          <line class="a-io" x1="375" y1="780" x2="262" y2="780" marker-end="url(#a1i)"/>
+          <text class="ts" x="268" y="794">fetch</text>
+
+          <!-- demo caller -->
+          <rect class="box" x="960" y="380" width="220" height="92" rx="4"/>
+          <text class="tb" x="972" y="400">pbac-demo / tests</text>
+          <text class="t" x="972" y="420">publish implementations</text>
+          <text class="t" x="972" y="438">send notices (events stand-in)</text>
+          <text class="t" x="972" y="456">call chat through ClientHub</text>
+          <line class="a" x1="960" y1="430" x2="857" y2="430" marker-end="url(#a1)"/>
+          <text class="ts" x="915" y="422" text-anchor="middle">notify</text>
+          <line class="a" x1="1070" y1="472" x2="1070" y2="598" marker-end="url(#a1)"/>
+          <text class="ts" x="1080" y="540">send_message</text>
+
+          <!-- gear chat -->
+          <rect class="gear g-chat" x="960" y="600" width="220" height="232" rx="5"/>
+          <rect class="plate p-chat" x="961" y="601" width="218" height="24" rx="4"/>
+          <text class="th" x="972" y="618">gear · chat</text>
+          <text class="mono" x="972" y="646">ChatService</text>
+          <text class="t" x="972" y="668">open_session:</text>
+          <text class="mono" x="972" y="686">check(OpenSession).await?</text>
+          <text class="t" x="972" y="712">send_message:</text>
+          <text class="mono" x="972" y="730">check(UseModel).await?</text>
+          <text class="ts" x="972" y="748">live lockout + model permit</text>
+          <text class="mono" x="972" y="800">→ Permit | Denied</text>
+
+          <line class="a-io" x1="960" y1="742" x2="847" y2="742" marker-end="url(#a1i)"/>
+          <text class="t-io" x="914" y="734" text-anchor="middle">.await</text>
+          <line class="a-push" x1="847" y1="796" x2="958" y2="796" marker-end="url(#a1p)"/>
+          <text class="t-acc" x="914" y="788" text-anchor="middle">Permit</text>
+        </svg>
+      </div>
+      <div class="legend">
+        <span><b class="k-sys"></b>system gear</span>
+        <span><b class="k-acc"></b>accounts</span>
+        <span><b class="k-mod"></b>models</span>
+        <span><b class="k-pbac"></b>pbac-runtime</span>
+        <span><b class="k-chat"></b>chat</span>
+        <span><i class="l-io"></i>provider or registry call</span>
+        <span><i class="l-push"></i>push and return values</span>
+        <span><i class="l-plan"></i>planned</span>
+      </div>
+      <figcaption>Accounts registers the live session guard and the sources for lockout and profile. Directory writes validate tenant and actor and preserve the last active tenant admin under one write lock. On open, the SDK checks the live lockout observation before accepting a permit. Chat checks lockout again on each send and caps tokens at the requested amount. A guard failure stops the call. Only the operator activation component holds the handle that can replace the active policy set.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Contract and implementations</h2>
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 1200 320" role="img" aria-label="The base GTS type is derived into a contract type per policy. Implementations are instances of the contract. The runtime activates the implementation pinned by the operator and rejects one that reads an undeclared fact.">
+          <defs>
+            <marker id="b1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="b1h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-hot" d="M0,0 L10,5 L0,10 z"/></marker>
+          </defs>
+          <rect class="box" x="20" y="115" width="270" height="96" rx="4"/>
+          <text class="ts" x="36" y="135">base type · libs/pbac</text>
+          <text class="mono" x="36" y="157">gts.cf.pbac._.policy.v1~</text>
+          <text class="t" x="36" y="179">id, rego, entrypoint,</text>
+          <text class="t" x="36" y="197">priority, contract</text>
+
+          <rect class="box" x="340" y="115" width="300" height="96" rx="4"/>
+          <text class="ts" x="356" y="135">contract · derived type · models-sdk</text>
+          <text class="mono" x="356" y="157">…~cf.models._.use_model.v1~</text>
+          <text class="t" x="356" y="179">meaning in Rust: UseModel</text>
+          <text class="t" x="356" y="197">request, decision, facts, examples</text>
+
+          <rect class="box" x="700" y="20" width="300" height="72" rx="4"/>
+          <text class="mono" x="716" y="44">…~cf.models._.default.v1</text>
+          <text class="t" x="716" y="64">shipped in the SDK</text>
+          <text class="ts" x="716" y="82">good</text>
+
+          <rect class="box-hot" x="700" y="122" width="300" height="72" rx="4"/>
+          <text class="mono" x="716" y="146">…~cf.pbac_demo._.strict.v1</text>
+          <text class="t" x="716" y="166">published and pinned by operator</text>
+          <text class="t-hot" x="716" y="184">good · active</text>
+
+          <rect class="box-err" x="700" y="224" width="300" height="72" rx="4"/>
+          <text class="mono" x="716" y="248">…~cf.pbac_demo._.billing.v1</text>
+          <text class="t" x="716" y="268">reads undeclared input.facts.billing</text>
+          <text class="t-err" x="716" y="286">admitted by registry · rejected by runtime</text>
+
+          <rect class="box" x="1050" y="115" width="130" height="96" rx="4"/>
+          <text class="tb" x="1064" y="137">active</text>
+          <text class="mono" x="1064" y="159">strict.v1</text>
+          <text class="ts" x="1064" y="181">operator pin</text>
+          <text class="ts" x="1064" y="197">matches digest</text>
+
+          <line class="a" x1="290" y1="163" x2="338" y2="163" marker-end="url(#b1)"/>
+          <text class="ts" x="314" y="155" text-anchor="middle">derives</text>
+          <line class="a" x1="640" y1="150" x2="698" y2="60" marker-end="url(#b1)"/>
+          <line class="a" x1="640" y1="163" x2="698" y2="158" marker-end="url(#b1)"/>
+          <line class="a" x1="640" y1="176" x2="698" y2="258" marker-end="url(#b1)"/>
+          <text class="ts" x="600" y="107" text-anchor="middle">instance of</text>
+          <line class="a-hot" x1="1000" y1="158" x2="1048" y2="160" marker-end="url(#b1h)"/>
+        </svg>
+      </div>
+      <figcaption>Authors publish candidates under distinct IDs. The operator chooses an exact instance and executable digest for each contract. Candidate priority is metadata. SDK examples check both outcomes before activation, including the required token ceiling on a model grant.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Policy updates and operator activation</h2>
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 1200 380" role="img" aria-label="Operator manifest and registry candidates converge on one atomic policy set. Failed updates preserve the running set.">
+          <defs>
+            <marker id="c1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="c1m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-muted" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="c1h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-hot" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="c1i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-io" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="c1e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-err" d="M0,0 L10,5 L0,10 z"/></marker>
+          </defs>
+
+          <rect class="box" x="20" y="25" width="250" height="62" rx="4"/>
+          <text class="tb" x="36" y="47">publish implementation</text>
+          <text class="t" x="36" y="67">demo, author or control plane</text>
+
+          <rect class="gear g-sys" x="320" y="25" width="470" height="62" rx="4"/>
+          <text class="tb" x="336" y="47">types-registry</text>
+          <text class="t" x="336" y="67">stores the instance, new ETag · emits entity_changed (planned)</text>
+          <line class="a" x1="270" y1="56" x2="318" y2="56" marker-end="url(#c1)"/>
+
+          <rect class="box planned" x="20" y="160" width="250" height="84" rx="4" style="stroke-dasharray:7 5"/>
+          <text class="tb" x="36" y="182">notice: PolicyChange</text>
+          <text class="t" x="36" y="202">today: notify() from the demo</text>
+          <text class="t" x="36" y="220">planned: event-broker consumer</text>
+          <polyline class="a-plan" points="360,87 360,124 145,124 145,158" marker-end="url(#c1m)"/>
+          <text class="ts" x="370" y="118">entity_changed (planned)</text>
+
+          <rect class="box" x="20" y="290" width="250" height="62" rx="4"/>
+          <text class="tb" x="36" y="312">timer: full reconcile</text>
+          <text class="t" x="36" y="332">every reconcile_interval (30s)</text>
+
+          <rect class="box" x="320" y="160" width="210" height="104" rx="4"/>
+          <text class="tb" x="336" y="182">position check</text>
+          <text class="t" x="336" y="204">duplicate → skip</text>
+          <text class="t" x="336" y="224">gap → full reconcile</text>
+          <text class="t" x="336" y="244">next or none → refresh(id)</text>
+          <line class="a" x1="270" y1="202" x2="318" y2="202" marker-end="url(#c1)"/>
+
+          <rect class="box-io" x="580" y="160" width="230" height="104" rx="4"/>
+          <text class="t-io" x="596" y="182">batch_get(If-None-Match)</text>
+          <text class="t" x="596" y="204">Unchanged → reuse</text>
+          <text class="t" x="596" y="224">Found → new document</text>
+          <text class="t" x="596" y="244">NotFound → drop instance</text>
+          <line class="a" x1="530" y1="212" x2="578" y2="212" marker-end="url(#c1)"/>
+          <line class="a-io" x1="695" y1="158" x2="695" y2="89" marker-end="url(#c1i)"/>
+          <text class="ts" x="705" y="128">read with ETag</text>
+          <polyline class="a" points="270,321 695,321 695,266" marker-end="url(#c1)"/>
+          <text class="ts" x="420" y="314">reconcile_all: list ids + batch_get</text>
+
+          <rect class="box" x="860" y="160" width="170" height="104" rx="4"/>
+          <text class="tb" x="876" y="182">Rego changed?</text>
+          <text class="t" x="876" y="204">no → reuse compiled</text>
+          <text class="t" x="876" y="224">yes → prepare:</text>
+          <text class="ts" x="876" y="244">compile, screens, examples</text>
+          <line class="a" x1="810" y1="212" x2="858" y2="212" marker-end="url(#c1)"/>
+
+          <rect class="box-hot" x="1070" y="120" width="110" height="76" rx="4"/>
+          <text class="t-hot" x="1082" y="142">good</text>
+          <text class="t" x="1082" y="162">match ID</text>
+          <text class="t" x="1082" y="180">and digest</text>
+          <rect class="box-err" x="1070" y="230" width="110" height="76" rx="4"/>
+          <text class="t-err" x="1082" y="252">rejected</text>
+          <text class="t" x="1082" y="272">last good</text>
+          <text class="t" x="1082" y="290">keeps serving</text>
+          <line class="a-hot" x1="1030" y1="196" x2="1068" y2="166" marker-end="url(#c1h)"/>
+          <line class="a-err" x1="1030" y1="232" x2="1068" y2="262" marker-end="url(#c1e)"/>
+        </svg>
+      </div>
+      <figcaption>An operator atomically replaces the manifest. A notice or timer schedules verification. Each manifest covers exactly the contracts linked into one binary. If a registry instance changes, its digest-verified release snapshot can supply the approved Rego even on cold startup. A missing instance or unusable pin prevents the swap. A running process keeps its previous set. Failed synchronizations retry after 1–60 seconds. Rollback selects the retained previous artifacts. Registry ETags avoid redundant reads of unchanged bodies.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>One check: plan, resolve, evaluate</h2>
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 1180 400" role="img" aria-label="A call pairs the request with the contract's precomputed plan, then resolves facts: .local() only from cache and fails on a miss, .await fetches on a miss through single-flight. Rego is then evaluated synchronously; check returns a Permit or a denial, evaluate returns a Verdict.">
+          <defs>
+            <marker id="d1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="d1h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-hot" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="d1i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-io" d="M0,0 L10,5 L0,10 z"/></marker>
+            <marker id="d1e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-err" d="M0,0 L10,5 L0,10 z"/></marker>
+          </defs>
+          <rect class="box" x="20" y="140" width="160" height="110" rx="4"/>
+          <text class="tb" x="36" y="164">request</text>
+          <text class="mono" x="36" y="188">&amp;SecurityContext</text>
+          <text class="mono" x="36" y="208">&amp;UseModel {…}</text>
+          <text class="ts" x="36" y="230">+ CheckOptions</text>
+
+          <rect class="box" x="210" y="120" width="210" height="150" rx="4"/>
+          <text class="tb" x="226" y="144">plan</text>
+          <text class="t" x="226" y="166">active implementation</text>
+          <text class="t" x="226" y="184">+ its precomputed plan:</text>
+          <text class="t" x="226" y="202">fact order, types,</text>
+          <text class="t" x="226" y="220">provider ∧ policy demand</text>
+          <text class="t" x="226" y="244">+ caller demand per check</text>
+
+          <rect class="box-hot" x="460" y="30" width="300" height="140" rx="4"/>
+          <text class="t-hot" x="476" y="54">.local() · plain fn</text>
+          <text class="mono" x="476" y="78">FactCache::lookup(key, req)</text>
+          <text class="t" x="476" y="100">hit → cached value</text>
+          <text class="t" x="476" y="120">miss → error, no fetch</text>
+          <text class="ts" x="476" y="142">Missing · TooOld · BelowRevision</text>
+          <text class="ts" x="476" y="158">· RequiresLive</text>
+
+          <rect class="box-io" x="460" y="220" width="300" height="160" rx="4"/>
+          <text class="t-io" x="476" y="244">.await · async</text>
+          <text class="t" x="476" y="268">hit → cached value</text>
+          <text class="t" x="476" y="288">miss → single-flight fetch</text>
+          <text class="mono" x="476" y="308">FactProvider::fetch (timeout)</text>
+          <text class="t" x="476" y="330">store: revision CAS, tombstones</text>
+          <text class="t" x="476" y="350">Strong: always fetch, never join</text>
+          <text class="ts" x="476" y="370">facts resolve in parallel</text>
+
+          <rect class="box-err" x="800" y="20" width="360" height="44" rx="4"/>
+          <text class="mono" x="980" y="47" text-anchor="middle">Err(PdpError::NotLocallySatisfiable(Miss))</text>
+
+          <rect class="box" x="800" y="130" width="170" height="130" rx="4"/>
+          <text class="tb" x="816" y="154">evaluate</text>
+          <text class="t" x="816" y="176">AuthZEN-shaped input</text>
+          <text class="t" x="816" y="196">+ facts</text>
+          <text class="t" x="816" y="216">Rego, 5 ms budget</text>
+          <text class="t" x="816" y="236">→ typed decision</text>
+
+          <rect class="box" x="1000" y="130" width="160" height="130" rx="4"/>
+          <text class="tb" x="1016" y="154">check → Permit&lt;D&gt;</text>
+          <text class="ts" x="1016" y="176">or CheckError::Denied</text>
+          <text class="tb" x="1016" y="200">evaluate → Verdict&lt;D&gt;</text>
+          <text class="ts" x="1016" y="218">allowed or not, as a value</text>
+          <text class="ts" x="1016" y="240">both carry Evidence</text>
+
+          <line class="a" x1="180" y1="195" x2="208" y2="195" marker-end="url(#d1)"/>
+          <line class="a" x1="420" y1="170" x2="458" y2="110" marker-end="url(#d1)"/>
+          <line class="a" x1="420" y1="220" x2="458" y2="290" marker-end="url(#d1)"/>
+          <line class="a-hot" x1="760" y1="130" x2="798" y2="172" marker-end="url(#d1h)"/>
+          <line class="a-err" x1="760" y1="62" x2="798" y2="44" marker-end="url(#d1e)"/>
+          <line class="a-io" x1="760" y1="300" x2="798" y2="222" marker-end="url(#d1i)"/>
+          <line class="a" x1="970" y1="195" x2="998" y2="195" marker-end="url(#d1)"/>
+        </svg>
+      </div>
+      <figcaption>A local check runs from eligible cached facts. Awaited checks share reads per key and batch compatible cold keys in groups of up to 32. Strong reads always visit the provider. Live-only facts keep revision floors without caching values. Overload returns FACT_READ_CAPACITY (503). The runtime checks cached ages again before evaluation. Each cache bounds slots and active reads and exposes eviction and overload counters.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Role revocation and revision tokens</h2>
+    <figure>
+      <div class="canvas">
+        <svg viewBox="0 0 1100 300" role="img" aria-label="After revoke_role the source is at revision r2 while the change event reaches the cache 300 ms later. In that window a .local() call returns a stale ALLOW, while a call with at_least(r2) fetches at once and returns DENY.">
+          <defs>
+            <marker id="e1p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-push" d="M0,0 L10,5 L0,10 z"/></marker>
+          </defs>
+          <line class="tick" x1="240" y1="34" x2="1040" y2="34"/>
+          <line class="tick" x1="240" y1="30" x2="240" y2="38"/><text class="ts" x="240" y="24" text-anchor="middle">0</text>
+          <line class="tick" x1="460" y1="30" x2="460" y2="38"/><text class="ts" x="460" y="24" text-anchor="middle">100 ms</text>
+          <line class="tick" x1="680" y1="30" x2="680" y2="38"/><text class="ts" x="680" y="24" text-anchor="middle">200 ms</text>
+          <line class="tick" x1="900" y1="30" x2="900" y2="38"/><text class="ts" x="900" y="24" text-anchor="middle">300 ms</text>
+          <line class="a-muted" x1="240" y1="44" x2="240" y2="286"/>
+
+          <text class="t" x="20" y="74">UserStore (source)</text>
+          <text class="t" x="20" y="134">FactCache&lt;UserProfile&gt;</text>
+          <text class="t" x="20" y="194">check(..).local()</text>
+          <text class="t" x="20" y="254">.at_least({accounts: r2}).await</text>
+
+          <rect class="seg" x="170" y="58" width="70" height="26" rx="3"/><text class="mono" x="205" y="76" text-anchor="middle">r1</text>
+          <rect class="seg-new" x="240" y="58" width="800" height="26" rx="3"/><text class="mono" x="254" y="76">r2  revoke_role → token {accounts: r2}</text>
+
+          <rect class="seg" x="170" y="118" width="730" height="26" rx="3"/><text class="mono" x="184" y="136">r1</text>
+          <rect class="seg-new" x="900" y="118" width="140" height="26" rx="3"/><text class="mono" x="914" y="136">minimum r2</text>
+          <line class="a-push" x1="248" y1="86" x2="896" y2="116" marker-end="url(#e1p)"/>
+          <text class="t-acc" x="600" y="96" text-anchor="middle">the event takes 300 ms to reach the cache</text>
+
+          <rect class="wash-err" x="240" y="178" width="660" height="26" rx="3"/>
+          <text class="t" x="254" y="196">ALLOW from stale r1 (window = event delay)</text>
+          <text class="tb" x="914" y="196">cache miss</text>
+
+          <rect class="seg-io" x="242" y="238" width="44" height="26" rx="3"/><text class="ts" x="264" y="255" text-anchor="middle">fetch</text>
+          <text class="t" x="296" y="256">BelowRevision (r1 &lt; r2) → fetch 20 ms → r2 → DENY at once</text>
+        </svg>
+      </div>
+      <figcaption>The local and token rows illustrate independent callers. An invalidation prevents new readers from joining an older fetch. A local check misses until a sufficient value is available. A token holder can fetch the new revision before delivery and warm the cache for subsequent calls. Duplicate events never renew the TTL.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Interfaces</h2>
+    <div class="ifaces">
+      <div class="iface">
+        <h3>Fact owner</h3>
+        <div class="who">accounts, models: declare the fact in the SDK, implement the provider in the gear</div>
+<pre><span class="c">// #[derive(Fact)] #[fact(source, name, key, max_staleness = "30s" | strong)]</span>
+pub trait Fact: Serialize + DeserializeOwned + Clone + Send + Sync + 'static {
+    type Key: Clone + Eq + Hash + Debug + Send + Sync + 'static;
+    const SOURCE: &amp;'static str;
+    const NAME: &amp;'static str;
+    const DEFAULT: Consistency;
+}
+pub trait CachedFact: Fact {}   <span class="c">// every fact that is not strong</span>
+
+#[async_trait]
+pub trait FactProvider&lt;F: Fact&gt;: Send + Sync {
+    async fn fetch(&amp;self, keys: &amp;[F::Key], requirement: &amp;Requirement)
+        -&gt; Result&lt;Vec&lt;(F::Key, Versioned&lt;F&gt;)&gt;, ProviderError&gt;;
+}
+<span class="c">// in the owning gear's init:</span>
+runtime.register_provider::&lt;F&gt;(Arc&lt;dyn FactProvider&lt;F&gt;&gt;) -&gt; Result&lt;FactSink&lt;F&gt;, WiringError&gt;
+impl&lt;F: Fact&gt; FactSink&lt;F&gt; {
+    fn publish(&amp;self, key: F::Key, fact: &amp;Versioned&lt;F&gt;, observed: Instant) -&gt; Result&lt;bool, _&gt;;   <span class="c">// revision CAS</span>
+    fn publish_all(&amp;self, observed: Instant, items) -&gt; Result&lt;usize, _&gt;;
+    fn invalidate_at(&amp;self, key: F::Key, minimum: Revision);
+}</pre>
+      </div>
+
+      <div class="iface">
+        <h3>Contract owner</h3>
+        <div class="who">SDK of the owning gear: GTS contract type, Rust request type, default implementation</div>
+<pre><span class="c">// GTS (libs/pbac/src/gts.rs): base type every implementation is an instance of</span>
+pub struct PolicyV1&lt;C&gt; { id, rego: String, entrypoint: String, priority: i32, contract: C }
+
+<span class="c">// #[gts_type_schema(base = PolicyV1, type_id = gts_id!("cf.pbac._.policy.v1~cf.models._.use_model.v1~"))]</span>
+pub struct UseModelPolicyV1;
+<span class="c">// gts_instance! { PolicyV1::&lt;UseModelPolicyV1&gt; { id, rego: include_str!(..), priority: 0, .. } }</span>
+
+<span class="c">// #[derive(Policy)] #[policy(contract = UseModelPolicyV1, action, resource, decision, document = examples, local)]</span>
+<span class="c">//                   #[policy(fact(alias: Type = subject | tenant | field [, consistency = …]))]</span>
+pub trait Policy: Serialize + Send + Sync + 'static {
+    type Decision: PolicyDecision;
+    const CONTRACT: &amp;'static str;          <span class="c">// GTS type id of the contract</span>
+    const ACTION: &amp;'static str;
+    const RESOURCE_TYPE: &amp;'static str;
+    const DECLARED_FACTS: &amp;'static [FactDecl];
+    fn contract_document() -&gt; ContractDocument;
+    fn constrain_permit(input: &amp;serde_json::Value, permit: &amp;mut Self::Decision);
+    fn resource_id(&amp;self) -&gt; Option&lt;String&gt;;
+    fn facts(&amp;self, ctx: &amp;SecurityContext, need: &amp;mut FactNeeds);
+}
+pub trait LocalPolicy: Policy {}           <span class="c">// only with `local`; every fact is CachedFact</span></pre>
+      </div>
+
+      <div class="iface">
+        <h3>Enforcement point</h3>
+        <div class="who">chat: takes <code>Arc&lt;PolicyRuntime&gt;</code> from the ClientHub</div>
+<pre><span class="c">// One builder, two intents, two terminals. This sits next to authz-resolver / PolicyEnforcer.</span>
+impl PolicyRuntime {
+    fn check&lt;'a, P: Policy&gt;(&amp;'a self, ctx: &amp;'a SecurityContext, req: &amp;'a P) -&gt; Check&lt;'a, P&gt;;        <span class="c">// enforce</span>
+    fn evaluate&lt;'a, P: Policy&gt;(&amp;'a self, ctx: &amp;'a SecurityContext, req: &amp;'a P) -&gt; Evaluate&lt;'a, P&gt;;  <span class="c">// report</span>
+    async fn prefetch&lt;P: Policy&gt;(&amp;self, ctx, req) -&gt; Result&lt;(), PdpError&gt;;
+}
+impl PolicyCall&lt;'_, P, I&gt; {                       <span class="c">// Check = PolicyCall&lt;_, _, Enforce&gt;, Evaluate = ..Inspect</span>
+    fn at_least(self, &amp;ConsistencyToken) -&gt; Self;
+    fn consistency(self, Consistency) -&gt; Self;
+    fn with_options(self, &amp;CheckOptions) -&gt; Self;
+    fn local(self) -&gt; I::Output where P: LocalPolicy;   <span class="c">// sync, cache only, never I/O</span>
+}
+<span class="c">// IntoFuture: `.await` uses fresh cached facts and fetches only the missing ones</span>
+check(..)    → Result&lt;Permit&lt;D&gt;, CheckError&gt;     <span class="c">// CheckError::{Denied (403), Undecided (fail closed)}</span>
+evaluate(..) → Result&lt;Verdict&lt;D&gt;, PdpError&gt;      <span class="c">// verdict.is_allowed(), .decision, .evidence</span>
+impl&lt;D&gt; Deref for Permit&lt;D&gt; { type Target = D; }  <span class="c">// permit.max_output_tokens; permit.evidence()</span></pre>
+      </div>
+
+      <div class="iface">
+        <h3>Platform: pbac-runtime</h3>
+        <div class="who">loads implementations, accepts change notices</div>
+<pre>PolicyAdmin::new(RuntimeConfig) -&gt; Result&lt;Self, WiringError&gt;         <span class="c">// collects linked contracts</span>
+PolicyAdmin::runtime(&amp;self) -&gt; Arc&lt;PolicyRuntime&gt;
+PolicyRuntime::prepare(&amp;self, contract, &amp;Implementation) -&gt; Result&lt;Prepared, WiringError&gt;  <span class="c">// compile + checks</span>
+PolicyAdmin::commit(&amp;self, Vec&lt;Arc&lt;Prepared&gt;&gt;)               <span class="c">// atomic swap</span>
+PolicyRuntime::active(&amp;self) -&gt; Vec&lt;ActiveImplementation&gt;
+PolicyRuntime::validate(&amp;self) -&gt; Result&lt;(), WiringError&gt;             <span class="c">// providers + implementations</span>
+
+PolicySync::reconcile_all(&amp;self) -&gt; Result&lt;SyncReport, SyncError&gt;    <span class="c">// list + batch_get(If-None-Match)</span>
+PolicySync::refresh(&amp;self, instance: &amp;str) -&gt; Result&lt;SyncReport, SyncError&gt;
+PolicySync::handle(&amp;self, &amp;PolicyChange) -&gt; Result&lt;SyncReport, SyncError&gt;  <span class="c">// position check, then refresh</span>
+PolicySync::rejected(&amp;self) -&gt; Vec&lt;Rejection&gt;
+PolicySync::last_rejection(&amp;self) -&gt; Option&lt;ActivationFailure&gt;  <span class="c">// reason and time; cleared on successful selection</span>
+
+PolicyChanges::notify(&amp;self, PolicyChange)       <span class="c">// never blocks; overflow → full reconcile</span>
+PolicyChange { entity: Option&lt;String&gt;, position: Option&lt;FeedPosition { topic, partition, sequence }&gt; }</pre>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Startup order</h2>
+    <ol class="steps">
+      <li><code>types-registry.init</code> (system gear): admits every linked GTS declaration: the base type, contracts and default implementations.</li>
+      <li><code>pbac-runtime.init</code>: collects linked contracts and publishes <code>PolicyRuntime</code> and <code>PolicyChanges</code> in the ClientHub.</li>
+      <li><code>accounts.init</code>, <code>models.init</code>: register fact providers; <code>models</code> pushes its catalog.</li>
+      <li><code>pbac-runtime.post_init</code>: loads the operator manifest from its absolute path and validates the complete release against registry identities and pinned digests, swaps the complete set, then <code>validate()</code>. A contract without an implementation or a fact without a provider stops startup.</li>
+      <li><code>chat.post_init</code>: takes the accounts session guard and <code>PolicyRuntime</code> and registers <code>ChatClientV1</code>.</li>
+      <li><code>pbac-runtime.serve</code>: applies notices and reconciles on a timer.</li>
+    </ol>
+    <p>Export executable examples and the request, fact and decision schemas with <code>cargo run -q -p pbac-demo -- --contracts</code>. Revisions are scoped to each source. Separate fact reads can observe different snapshots. The Rust SDK uses an AuthZEN-shaped input.</p>
+  </section>
+</div>
+
+</body></html>
