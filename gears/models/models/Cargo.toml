@@ -11,7 +11,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-accounts-sdk = { workspace = true }
 models-sdk = { workspace = true }
 pbac = { workspace = true }
 pbac-runtime = { workspace = true }

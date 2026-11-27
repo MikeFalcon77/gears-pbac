@@ -6,6 +6,10 @@ use syn::parse::{Parse, ParseStream};
 use syn::{Data, DeriveInput, Fields, Ident, LitStr, Token, Type};
 
 use crate::duration::parse_millis;
+use crate::fact::{FACT_BASE, parse_segment};
+
+/// The GTS id of the contract base type.
+const POLICY_BASE: &str = "gts.cf.pbac._.policy.v1~";
 
 enum KeySource {
     Subject,
@@ -13,91 +17,122 @@ enum KeySource {
     Field(Ident),
 }
 
+impl KeySource {
+    fn path(&self) -> String {
+        match self {
+            Self::Subject => "subject.id".to_owned(),
+            Self::Tenant => "subject.properties.tenant_id".to_owned(),
+            Self::Field(field) => format!("resource.properties.{field}"),
+        }
+    }
+}
+
 enum ConsistencySpec {
     Strong(Span),
     MaxStaleness(u64),
 }
 
+/// Another gear's fact by GTS segment, or an own fact by Rust type.
+enum FactRef {
+    Id(LitStr),
+    Type(Box<Type>),
+}
+
 struct FactSpec {
     alias: Ident,
-    ty: Type,
-    key: KeySource,
+    fact: FactRef,
+    key: Option<KeySource>,
     consistency: Option<ConsistencySpec>,
 }
 
 impl Parse for FactSpec {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let alias: Ident = input.parse()?;
-        input.parse::<Token![:]>()?;
-        let ty: Type = input.parse()?;
         input.parse::<Token![=]>()?;
-        let key_ident: Ident = input.parse()?;
-        let key = if key_ident == "subject" {
-            KeySource::Subject
-        } else if key_ident == "tenant" {
-            KeySource::Tenant
+        let fact = if input.peek(LitStr) {
+            let id: LitStr = input.parse()?;
+            parse_segment(&id, "fact")?;
+            FactRef::Id(id)
         } else {
-            KeySource::Field(key_ident)
+            FactRef::Type(Box::new(input.parse()?))
         };
-
-        let mut consistency: Option<ConsistencySpec> = None;
+        let mut spec = Self {
+            alias,
+            fact,
+            key: None,
+            consistency: None,
+        };
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
                 break;
             }
             let option: Ident = input.parse()?;
-            if option != "consistency" {
-                return Err(syn::Error::new(
-                    option.span(),
-                    "expected `consistency = ...`",
-                ));
-            }
             input.parse::<Token![=]>()?;
-            if consistency.is_some() {
-                return Err(syn::Error::new(
-                    option.span(),
-                    "`consistency` is given twice",
-                ));
-            }
-            consistency = Some(if input.peek(LitStr) {
-                ConsistencySpec::MaxStaleness(parse_millis(&input.parse::<LitStr>()?)?)
-            } else {
-                let mode: Ident = input.parse()?;
-                if mode != "strong" {
+            if option == "key" {
+                if spec.key.is_some() {
+                    return Err(syn::Error::new(option.span(), "`key` is given twice"));
+                }
+                let key: Ident = input.parse()?;
+                spec.key = Some(if key == "subject" {
+                    KeySource::Subject
+                } else if key == "tenant" {
+                    KeySource::Tenant
+                } else {
+                    KeySource::Field(key)
+                });
+            } else if option == "consistency" {
+                if spec.consistency.is_some() {
                     return Err(syn::Error::new(
-                        mode.span(),
-                        "expected `strong` or a duration such as \"5s\"",
+                        option.span(),
+                        "`consistency` is given twice",
                     ));
                 }
-                ConsistencySpec::Strong(mode.span())
-            });
+                spec.consistency = Some(if input.peek(LitStr) {
+                    ConsistencySpec::MaxStaleness(parse_millis(&input.parse::<LitStr>()?)?)
+                } else {
+                    let mode: Ident = input.parse()?;
+                    if mode != "strong" {
+                        return Err(syn::Error::new(
+                            mode.span(),
+                            "expected `strong` or a duration such as \"5s\"",
+                        ));
+                    }
+                    ConsistencySpec::Strong(mode.span())
+                });
+            } else {
+                return Err(syn::Error::new(
+                    option.span(),
+                    "expected `key = subject | tenant | <field>` or `consistency = ...`",
+                ));
+            }
         }
-        Ok(Self {
-            alias,
-            ty,
-            key,
-            consistency,
-        })
+        Ok(spec)
     }
-}
-
-/// `contract = SomeContractV1` (a GTS type) or `contract = "gts.…~"`.
-enum ContractRef {
-    Type(Box<Type>),
-    Id(LitStr),
 }
 
 #[derive(Default)]
 struct Args {
-    contract: Option<ContractRef>,
+    contract: Option<LitStr>,
     action: Option<LitStr>,
     resource: Option<LitStr>,
     decision: Option<Type>,
-    document: Option<syn::Path>,
+    examples: Option<LitStr>,
+    description: Option<LitStr>,
     guard: Option<syn::Path>,
     local: bool,
     facts: Vec<FactSpec>,
+}
+
+fn set<T>(
+    slot: &mut Option<T>,
+    value: T,
+    meta: &syn::meta::ParseNestedMeta<'_>,
+) -> syn::Result<()> {
+    if slot.replace(value).is_some() {
+        return Err(meta.error("this `policy` argument is given twice"));
+    }
+    Ok(())
 }
 
 fn parse_args(input: &DeriveInput) -> syn::Result<Args> {
@@ -105,60 +140,39 @@ fn parse_args(input: &DeriveInput) -> syn::Result<Args> {
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("policy")) {
         attr.parse_nested_meta(|meta| {
             let path = &meta.path;
-            let duplicate = || meta.error("this `policy` argument is given twice");
             if path.is_ident("contract") {
-                if args.contract.is_some() {
-                    return Err(duplicate());
-                }
-                let value = meta.value()?;
-                args.contract = Some(if value.peek(LitStr) {
-                    let id: LitStr = value.parse()?;
-                    if !id.value().ends_with('~') {
-                        return Err(syn::Error::new(
-                            id.span(),
-                            "a contract id is a GTS type id and ends with `~`",
-                        ));
-                    }
-                    ContractRef::Id(id)
-                } else {
-                    ContractRef::Type(Box::new(value.parse()?))
-                });
+                let id: LitStr = meta.value()?.parse()?;
+                parse_segment(&id, "contract")?;
+                set(&mut args.contract, id, &meta)
             } else if path.is_ident("action") {
-                if args.action.replace(meta.value()?.parse()?).is_some() {
-                    return Err(duplicate());
-                }
+                set(&mut args.action, meta.value()?.parse()?, &meta)
             } else if path.is_ident("resource") {
-                if args.resource.replace(meta.value()?.parse()?).is_some() {
-                    return Err(duplicate());
-                }
+                set(&mut args.resource, meta.value()?.parse()?, &meta)
             } else if path.is_ident("decision") {
-                if args.decision.replace(meta.value()?.parse()?).is_some() {
-                    return Err(duplicate());
-                }
-            } else if path.is_ident("document") {
-                if args.document.replace(meta.value()?.parse()?).is_some() {
-                    return Err(duplicate());
-                }
+                set(&mut args.decision, meta.value()?.parse()?, &meta)
+            } else if path.is_ident("examples") {
+                set(&mut args.examples, meta.value()?.parse()?, &meta)
+            } else if path.is_ident("description") {
+                set(&mut args.description, meta.value()?.parse()?, &meta)
             } else if path.is_ident("guard") {
-                if args.guard.replace(meta.value()?.parse()?).is_some() {
-                    return Err(duplicate());
-                }
+                set(&mut args.guard, meta.value()?.parse()?, &meta)
             } else if path.is_ident("local") {
                 if args.local {
-                    return Err(duplicate());
+                    return Err(meta.error("this `policy` argument is given twice"));
                 }
                 args.local = true;
+                Ok(())
             } else if path.is_ident("fact") {
                 let content;
                 syn::parenthesized!(content in meta.input);
                 args.facts.push(content.parse()?);
+                Ok(())
             } else {
-                return Err(meta.error(
+                Err(meta.error(
                     "unknown `policy` argument; expected `contract`, `action`, `resource`, \
-                     `decision`, `document`, `guard`, `local` or `fact(...)`",
-                ));
+                     `decision`, `examples`, `description`, `guard`, `local` or `fact(...)`",
+                ))
             }
-            Ok(())
         })?;
     }
     Ok(args)
@@ -201,7 +215,16 @@ fn validate(args: &Args, ident: &Ident, fields: &BTreeSet<String>) -> syn::Resul
         if !aliases.insert(fact.alias.to_string()) {
             return Err(syn::Error::new(fact.alias.span(), "duplicate fact alias"));
         }
-        let reserved = match fact.key {
+        let Some(key) = &fact.key else {
+            return Err(syn::Error::new(
+                fact.alias.span(),
+                format!(
+                    "fact `{}` needs `key = subject | tenant | <field>`: where its key comes from",
+                    fact.alias
+                ),
+            ));
+        };
+        let reserved = match key {
             KeySource::Subject => Some("subject"),
             KeySource::Tenant => Some("tenant"),
             KeySource::Field(_) => None,
@@ -217,7 +240,7 @@ fn validate(args: &Args, ident: &Ident, fields: &BTreeSet<String>) -> syn::Resul
                 ),
             ));
         }
-        if let KeySource::Field(field) = &fact.key
+        if let KeySource::Field(field) = key
             && !fields.contains(&field.to_string())
         {
             return Err(syn::Error::new(
@@ -237,6 +260,88 @@ fn validate(args: &Args, ident: &Ident, fields: &BTreeSet<String>) -> syn::Resul
     Ok(())
 }
 
+/// Reads the examples file at expansion time, so a malformed one is a
+/// compile error, and returns its path for `include_str!`.
+fn examples_path(lit: &LitStr) -> syn::Result<String> {
+    let dir = std::env::var("CARGO_MANIFEST_DIR")
+        .map_err(|_| syn::Error::new(lit.span(), "CARGO_MANIFEST_DIR is not set"))?;
+    let path = std::path::Path::new(&dir).join(lit.value());
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        syn::Error::new(lit.span(), format!("cannot read `{}`: {e}", path.display()))
+    })?;
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Array(_)) => {}
+        Ok(_) => {
+            return Err(syn::Error::new(
+                lit.span(),
+                "the examples file must be a JSON array",
+            ));
+        }
+        Err(e) => {
+            return Err(syn::Error::new(
+                lit.span(),
+                format!("the examples file is not JSON: {e}"),
+            ));
+        }
+    }
+    Ok(path.display().to_string())
+}
+
+fn consistency_tokens(spec: Option<&ConsistencySpec>) -> TokenStream {
+    match spec {
+        None => quote!(::core::option::Option::None),
+        Some(ConsistencySpec::Strong(_)) => {
+            quote!(::core::option::Option::Some(::pbac::Consistency::Strong))
+        }
+        Some(ConsistencySpec::MaxStaleness(ms)) => quote! {
+            ::core::option::Option::Some(::pbac::Consistency::BoundedStaleness(
+                ::core::time::Duration::from_millis(#ms)
+            ))
+        },
+    }
+}
+
+/// Compile-time checks for facts named by Rust type: the key converts to the
+/// fact's key type, and a `local` policy reads only cacheable facts.
+fn typed_checks(args: &Args, ident: &Ident) -> TokenStream {
+    let keys = args.facts.iter().filter_map(|fact| {
+        let FactRef::Type(ty) = &fact.fact else {
+            return None;
+        };
+        let key = match fact.key.as_ref()? {
+            KeySource::Subject => quote!(ctx.subject_id()),
+            KeySource::Tenant => quote!(ctx.subject_tenant_id()),
+            KeySource::Field(field) => quote!(::core::clone::Clone::clone(&request.#field)),
+        };
+        Some(quote! {
+            let _: <#ty as ::pbac::Fact>::Key = ::core::convert::Into::into(#key);
+        })
+    });
+    let cached = args.local.then(|| {
+        let tys = args.facts.iter().filter_map(|f| match &f.fact {
+            FactRef::Type(ty) => Some(ty),
+            FactRef::Id(_) => None,
+        });
+        let span = ident.span();
+        quote::quote_spanned! {span=>
+            impl ::pbac::LocalPolicy for #ident {}
+            const _: () = {
+                const fn assert_cached<T: ::pbac::CachedFact>() {}
+                #( assert_cached::<#tys>(); )*
+            };
+        }
+    });
+    quote! {
+        const _: () = {
+            #[allow(dead_code, clippy::used_underscore_binding)]
+            fn keys(ctx: &::pbac::__private::SecurityContext, request: &#ident) {
+                #(#keys)*
+            }
+        };
+        #cached
+    }
+}
+
 pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let ident = &input.ident;
     if !input.generics.params.is_empty() {
@@ -251,13 +356,11 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let missing =
         |what: &str| syn::Error::new_spanned(ident, format!("`#[policy(...)]` needs `{what}`"));
-    let contract = match args.contract.as_ref() {
-        Some(ContractRef::Type(ty)) => {
-            quote!(<#ty as ::pbac::__private::gts::GtsSchema>::TYPE_ID)
-        }
-        Some(ContractRef::Id(id)) => quote!(#id),
-        None => return Err(missing("contract = SomeContractV1")),
-    };
+    let segment = args
+        .contract
+        .as_ref()
+        .ok_or_else(|| missing("contract = \"vendor.package._.name.v1\""))?;
+    let contract = format!("{POLICY_BASE}{}~", segment.value());
     let action = args
         .action
         .as_ref()
@@ -266,38 +369,31 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         .resource
         .as_ref()
         .ok_or_else(|| missing("resource = \"...\""))?;
+    let examples = args
+        .examples
+        .as_ref()
+        .ok_or_else(|| missing("examples = \"policies/<name>.examples.json\""))?;
+    let examples = examples_path(examples)?;
+    let description = args.description.as_ref().map_or_else(
+        || format!("Policy contract {}", segment.value()),
+        LitStr::value,
+    );
     let decision = args
         .decision
         .as_ref()
         .map_or_else(|| quote!(::pbac::Decision), |ty| quote!(#ty));
     let decls = args.facts.iter().map(|fact| {
         let alias = fact.alias.to_string();
-        let ty = &fact.ty;
-        let consistency = match &fact.consistency {
-            None => quote!(::core::option::Option::None),
-            Some(ConsistencySpec::Strong(_)) => {
-                quote!(::core::option::Option::Some(::pbac::Consistency::Strong))
+        let id = match &fact.fact {
+            FactRef::Id(id) => {
+                let full = format!("{FACT_BASE}{}~", id.value());
+                quote!(#full)
             }
-            Some(ConsistencySpec::MaxStaleness(ms)) => quote! {
-                ::core::option::Option::Some(::pbac::Consistency::BoundedStaleness(
-                    ::core::time::Duration::from_millis(#ms)
-                ))
-            },
+            FactRef::Type(ty) => quote!(<#ty as ::pbac::Fact>::TYPE_ID),
         };
-        quote!(::pbac::FactDecl::of::<#ty>(#alias, #consistency))
-    });
-
-    let needs = args.facts.iter().map(|fact| {
-        let alias = fact.alias.to_string();
-        let ty = &fact.ty;
-        let key = match &fact.key {
-            KeySource::Subject => quote!(::core::convert::Into::into(ctx.subject_id())),
-            KeySource::Tenant => quote!(::core::convert::Into::into(ctx.subject_tenant_id())),
-            KeySource::Field(field) => quote! {
-                ::core::convert::Into::into(::core::clone::Clone::clone(&self.#field))
-            },
-        };
-        quote!(need.fact::<#ty>(#alias, #key);)
+        let key = fact.key.as_ref().map(KeySource::path).unwrap_or_default();
+        let consistency = consistency_tokens(fact.consistency.as_ref());
+        quote!(::pbac::FactDecl { alias: #alias, fact: #id, key: #key, consistency: #consistency })
     });
 
     let resource_id_fn = resource_id_field.map(|field| {
@@ -307,48 +403,36 @@ pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
         }
     });
-
-    let local = args.local;
-    let local_impl = local.then(|| {
-        let tys = args.facts.iter().map(|f| &f.ty);
-        let span = ident.span();
-        quote::quote_spanned! {span=>
-            impl ::pbac::LocalPolicy for #ident {}
-            const _: () = {
-                const fn assert_cached<T: ::pbac::CachedFact>() {}
-                #( assert_cached::<#tys>(); )*
-            };
-        }
-    });
-
-    let document = args
-        .document
-        .ok_or_else(|| missing("document = contract_document"))?;
-    let guard = args.guard.map(|path| quote! {
+    let guard = args.guard.as_ref().map(|path| quote! {
         fn constrain_permit(input: &::pbac::__private::Value, decision: &mut Self::Decision) { #path(input, decision); }
     });
+    let local = args.local;
+    let checks = typed_checks(&args, ident);
     Ok(quote! {
         impl ::pbac::Policy for #ident {
             type Decision = #decision;
             const CONTRACT: &'static str = #contract;
             const ACTION: &'static str = #action;
             const RESOURCE_TYPE: &'static str = #resource;
+            const LOCAL: bool = #local;
             const DECLARED_FACTS: &'static [::pbac::FactDecl] = &[#(#decls),*];
-
-            fn contract_document() -> ::pbac::ContractDocument { #document() }
+            const EXAMPLES: &'static str = ::core::include_str!(#examples);
+            const DESCRIPTION: &'static str = #description;
             #guard
             #resource_id_fn
-
-            #[allow(unused_variables)]
-            fn facts(&self, ctx: &::pbac::__private::SecurityContext, need: &mut ::pbac::FactNeeds) {
-                #(#needs)*
-            }
         }
 
-        #local_impl
+        #checks
 
         ::pbac::__private::inventory::submit! {
-            ::pbac::PolicyDescriptor::of::<#ident>(#local)
+            ::pbac::PolicyDescriptor::of::<#ident>()
+        }
+
+        ::pbac::__private::toolkit_gts::inventory::submit! {
+            ::pbac::__private::toolkit_gts::InventoryTypeSchema {
+                type_id: #contract,
+                schema_fn: ::pbac::gts::contract_type_schema_text::<#ident>,
+            }
         }
     })
 }

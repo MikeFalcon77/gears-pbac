@@ -12,8 +12,6 @@ workspace = true
 
 [dependencies]
 pbac = { workspace = true }
-toolkit-gts = { workspace = true }
-gts = { workspace = true }
 schemars = { workspace = true }
 serde_json = { workspace = true }
 toolkit-canonical-errors = { workspace = true }

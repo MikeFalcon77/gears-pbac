@@ -2,8 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use accounts_sdk::Role;
-use models_sdk::{ModelCard, ModelId, ModelTier};
+use models_sdk::{ModelCard, ModelId, ModelLimits, ModelTier};
 
 /// Standard model, open to every member.
 pub const LITE: &str = "assistant-lite";
@@ -11,6 +10,10 @@ pub const LITE: &str = "assistant-lite";
 pub const PRO: &str = "assistant-pro";
 /// Retired model.
 pub const LEGACY: &str = "legacy-v1";
+
+fn roles(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
 
 /// Every seeded model.
 #[must_use]
@@ -21,8 +24,10 @@ pub fn catalog() -> Vec<(ModelId, ModelCard)> {
             ModelCard {
                 tier: ModelTier::Standard,
                 enabled: true,
-                allowed_roles: BTreeSet::from([Role::Member, Role::Developer, Role::Admin]),
-                max_output_tokens: 1_024,
+                allowed_roles: roles(&["member", "developer", "admin"]),
+                limits: ModelLimits {
+                    max_output_tokens: 1_024,
+                },
             },
         ),
         (
@@ -30,8 +35,10 @@ pub fn catalog() -> Vec<(ModelId, ModelCard)> {
             ModelCard {
                 tier: ModelTier::Premium,
                 enabled: true,
-                allowed_roles: BTreeSet::from([Role::Developer, Role::Admin]),
-                max_output_tokens: 8_192,
+                allowed_roles: roles(&["developer", "admin"]),
+                limits: ModelLimits {
+                    max_output_tokens: 8_192,
+                },
             },
         ),
         (
@@ -39,8 +46,10 @@ pub fn catalog() -> Vec<(ModelId, ModelCard)> {
             ModelCard {
                 tier: ModelTier::Standard,
                 enabled: false,
-                allowed_roles: BTreeSet::from([Role::Member]),
-                max_output_tokens: 512,
+                allowed_roles: roles(&["member"]),
+                limits: ModelLimits {
+                    max_output_tokens: 512,
+                },
             },
         ),
     ]

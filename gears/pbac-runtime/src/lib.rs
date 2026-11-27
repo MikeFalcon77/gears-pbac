@@ -5,12 +5,15 @@
 //!   publishes the runtime and the [`PolicyChanges`] sender in the
 //!   `ClientHub`, so gears that `deps = [pbac_runtime]` can register their
 //!   fact providers in their own `init`;
-//! - `post_init` (after every gear's `init`): reads every implementation
-//!   from types-registry, verifies the operator manifest and atomically activates its pins, then checks the
-//!   wiring (providers for every fact, an implementation for every
-//!   contract) and refuses to start otherwise;
-//! - `serve`: applies change notices as they come and reconciles everything
-//!   periodically, in case a notice was lost.
+//! - `post_init` (after every gear's `init`): reads the fact and contract
+//!   types from types-registry and checks every linked Rust contract against
+//!   its registry definition; reads every implementation, runs V1–V6 on it,
+//!   verifies the operator manifest and atomically activates its pins; then
+//!   checks the wiring (providers for every fact, an implementation for
+//!   every contract) and refuses to start otherwise;
+//! - `serve`: applies change notices as they come (a notice about a fact or
+//!   contract type re-checks the implementations that depend on it) and
+//!   reconciles everything periodically, in case a notice was lost.
 
 #![forbid(unsafe_code)]
 
@@ -28,7 +31,10 @@ use types_registry_sdk::PlatformTypesRegistryApi;
 pub use feed::{FeedPosition, PolicyChange, PolicyChanges};
 pub use pbac::PolicyRuntime;
 use pbac::RuntimeConfig;
-pub use sync::{ActivationFailure, PolicySync, Rejection, SyncError, SyncReport, SyncStats};
+pub use sync::{
+    ActivationFailure, ContractHealth, Degradation, PolicySync, Rejection, SyncError, SyncReport,
+    SyncStats,
+};
 
 use crate::feed::PolicyChangeReceiver;
 
@@ -47,6 +53,9 @@ pub struct PbacRuntimeConfig {
     pub reconcile_interval_ms: u64,
     /// Deadline of one types-registry call.
     pub registry_timeout_ms: u64,
+    /// Implementation coverage (V5) below this percentage refuses
+    /// activation; unset only warns.
+    pub min_coverage_percent: Option<u8>,
 }
 
 impl Default for PbacRuntimeConfig {
@@ -57,6 +66,7 @@ impl Default for PbacRuntimeConfig {
             provider_timeout_ms: 250,
             reconcile_interval_ms: 30_000,
             registry_timeout_ms: 5_000,
+            min_coverage_percent: None,
         }
     }
 }
@@ -68,6 +78,7 @@ impl PbacRuntimeConfig {
         RuntimeConfig {
             eval_budget: Duration::from_millis(self.eval_budget_ms),
             provider_timeout: Duration::from_millis(self.provider_timeout_ms),
+            min_coverage: self.min_coverage_percent,
         }
     }
 

@@ -55,7 +55,7 @@ pub struct Miss {
     /// Full fact name, `source.name`.
     pub fact: String,
     /// Alias the policy reads it under.
-    pub alias: &'static str,
+    pub alias: String,
     /// Debug rendering of the key.
     pub key: String,
     /// Why the cache could not serve it.
@@ -199,33 +199,27 @@ pub enum WiringError {
         /// Compiler detail.
         message: String,
     },
-    /// The Rego reads `input.facts.<alias>` the Rust type does not declare.
-    #[error("policy `{policy}` reads undeclared fact `input.facts.{alias}`")]
-    UndeclaredFact {
-        /// Policy id.
+    /// The implementation fails a V1–V6 check against the schemas of its
+    /// contract and facts.
+    #[error("policy `{policy}` is refused: {message}")]
+    Verification {
+        /// Implementation id.
         policy: String,
-        /// The alias read.
-        alias: String,
+        /// Every blocking finding.
+        message: String,
     },
-    /// The Rego reads a field the fact does not have (a typo, or a field
-    /// renamed in Rust). In a deny-list policy that would fail open.
-    #[error("policy `{policy}` reads `input.facts.{alias}.{field}`, which the fact does not have")]
-    UnknownFactField {
-        /// Policy id.
-        policy: String,
-        /// The alias read.
-        alias: String,
-        /// The missing field.
-        field: String,
+    /// A linked Rust contract disagrees with its registry definition.
+    #[error("policy contract `{contract}` differs from the registry: {message}")]
+    ContractMismatch {
+        /// Contract (GTS type id).
+        contract: String,
+        /// What differs.
+        message: String,
     },
-    /// The Rego indexes `input.facts` dynamically, so what it reads cannot
-    /// be checked.
-    #[error("policy `{policy}` indexes `input.facts` dynamically")]
-    DynamicFactAccess {
-        /// Policy id.
-        policy: String,
-    },
-    /// Two linked policy types claim one contract.
+    /// A GTS declaration linked into the process is malformed.
+    #[error("linked GTS declarations are malformed: {0}")]
+    Catalog(String),
+    /// Two linked types claim one contract.
     #[error("policy contract `{0}` is claimed twice")]
     DuplicatePolicy(String),
     /// An implementation names a contract that is not linked into this

@@ -1,13 +1,13 @@
 error[E0277]: `Open` is not a `local` policy, so it cannot be checked without I/O
-  --> tests/ui/local_needs_local_policy.rs:24:40
+  --> tests/ui/local_needs_local_policy.rs:21:40
    |
-24 |     let _ = runtime.check(&ctx, &Open).local();
+21 |     let _ = runtime.check(&ctx, &Open).local();
    |                                        ^^^^^ `.local()` needs a policy declared with `#[policy(local)]`
    |
 help: the trait `LocalPolicy` is not implemented for `Open`
-  --> tests/ui/local_needs_local_policy.rs:19:1
+  --> tests/ui/local_needs_local_policy.rs:16:1
    |
-19 | struct Open;
+16 | struct Open;
    | ^^^^^^^^^^^
    = note: use `.await` instead, which may call fact providers
 note: required by a bound in `PolicyCall::<'_, P, I>::local`

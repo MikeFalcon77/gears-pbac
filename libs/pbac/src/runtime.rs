@@ -1,6 +1,5 @@
 //! The local policy decision point.
 
-use std::any::TypeId;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::IntoFuture;
@@ -10,21 +9,22 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use futures::future::{BoxFuture, try_join_all};
+use pbac_verify::{Catalog, ContractSpec, ImplementationDoc, Report};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
-use toolkit_policy_evaluation::{
-    CompiledDocument, EvaluationBudget, EvaluationContext, RegoBackend, compile_screened,
-};
+use toolkit_policy_evaluation::{CompiledDocument, EvaluationBudget, EvaluationContext};
 use toolkit_security::SecurityContext;
 
-use crate::cache::{FactRegistry, FactSink, FactStats};
+use crate::cache::{Cached, FactRegistry, FactSink, FactStats};
 use crate::consistency::{Consistency, ConsistencyToken, Requirement};
 use crate::error::{CheckError, Miss, PdpError, WiringError};
-use crate::evidence::{Evidence, FactUse, Permit, Verdict};
-use crate::fact::{Fact, FactProvider};
-use crate::policy::{
-    FactNeeds, LocalPolicy, LookupError, Need, Policy, PolicyDecision, PolicyDescriptor, Resolved,
-};
+use crate::evidence::{Evidence, FactSource, FactUse, Permit, Verdict};
+use crate::fact::{Fact, FactProvider, canonical_key, key_repr};
+use crate::policy::{LocalPolicy, Policy, PolicyDecision, PolicyDescriptor};
+
+type Resolved = (Arc<Cached>, FactSource);
+/// The active implementation and the input without facts.
+type Begun = (Arc<Prepared>, Map<String, Value>);
 
 /// Runtime limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,9 @@ pub struct RuntimeConfig {
     pub eval_budget: Duration,
     /// Deadline of one provider call, separate from the evaluation budget.
     pub provider_timeout: Duration,
+    /// Implementation coverage (V5) below this refuses activation; `None`
+    /// only warns.
+    pub min_coverage: Option<u8>,
 }
 
 impl Default for RuntimeConfig {
@@ -40,6 +43,7 @@ impl Default for RuntimeConfig {
         Self {
             eval_budget: Duration::from_millis(5),
             provider_timeout: Duration::from_millis(250),
+            min_coverage: None,
         }
     }
 }
@@ -79,7 +83,7 @@ impl CheckOptions {
         for demand in &self.demands {
             req = req.tighten(*demand);
         }
-        if let Some(rev) = self.token.get(entry.source) {
+        if let Some(rev) = self.token.get(&entry.source) {
             req = req.tighten(Consistency::AtLeastRevision(rev));
         }
         req
@@ -97,6 +101,8 @@ pub struct Implementation {
     pub rego: String,
     /// Name of the rule the decision is read from.
     pub entrypoint: String,
+    /// Rego module of `test_*` rules, if any.
+    pub tests: Option<String>,
 }
 
 /// Identity of the executable policy bytes (entrypoint, NUL, UTF-8 Rego).
@@ -136,17 +142,70 @@ impl PolicyAdmin {
             policies.into_iter().map(|p| (p.contract(), p)).collect(),
         ));
     }
+
+    /// Replaces the fact and contract schemas later `prepare` calls check
+    /// against, after checking that every linked Rust contract agrees with
+    /// its registry definition. Returns warnings (compatibility the checker
+    /// could not prove).
+    ///
+    /// # Errors
+    ///
+    /// [`WiringError::ContractMismatch`] for every linked contract the
+    /// registry defines differently; nothing is replaced then.
+    pub fn install_catalog(&self, catalog: Catalog) -> Result<Vec<String>, WiringError> {
+        let warnings = crate::linked::check(&self.0.contracts, &self.0.facts, &catalog)?;
+        self.0.catalog.store(Arc::new(catalog));
+        Ok(warnings)
+    }
 }
 
 /// Precomputed per fact of a contract: everything about it that does not
 /// depend on the request.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PlanEntry {
-    alias: &'static str,
-    fact_type: TypeId,
-    source: &'static str,
-    /// Provider default ∧ policy demand.
+    alias: Arc<str>,
+    /// GTS type id.
+    fact: Arc<str>,
+    /// `source.name`, for evidence.
+    name: Arc<str>,
+    /// Scopes the revisions of a consistency token.
+    source: String,
+    /// Dotted input path of the key.
+    key: Vec<String>,
+    /// Fact freshness ∧ contract demand.
     base: Requirement,
+}
+
+/// The plan of `contract` under `catalog`. A fact served in this process
+/// is never read looser than its owner's own default, whatever the registry
+/// says.
+fn plan_of(contract: &ContractSpec, catalog: &Catalog, facts: &FactRegistry) -> Arc<[PlanEntry]> {
+    contract
+        .facts
+        .iter()
+        .map(|binding| {
+            let mut base = catalog
+                .facts
+                .get(&binding.fact)
+                .map_or(Requirement::of(Consistency::Strong), |f| {
+                    Requirement::of(crate::gts::consistency(f.freshness))
+                });
+            if let Some(demand) = binding.demand {
+                base = base.tighten(crate::gts::consistency(demand));
+            }
+            if let Some(cache) = facts.get(&binding.fact) {
+                base = base.tighten(cache.default_consistency());
+            }
+            PlanEntry {
+                alias: Arc::from(binding.alias.as_str()),
+                fact: Arc::from(binding.fact.as_str()),
+                name: Arc::from(pbac_verify::fact_name(&binding.fact).as_str()),
+                source: pbac_verify::fact_source(&binding.fact),
+                key: binding.key.split('.').map(str::to_owned).collect(),
+                base,
+            }
+        })
+        .collect()
 }
 
 /// A compiled, validated implementation, ready to activate. Compiling is
@@ -159,6 +218,8 @@ pub struct Prepared {
     version: u64,
     document: Arc<dyn CompiledDocument>,
     plan: Arc<[PlanEntry]>,
+    report: Arc<Report>,
+    source: Arc<ImplementationDoc>,
 }
 
 impl Prepared {
@@ -186,6 +247,17 @@ impl Prepared {
         self.version
     }
 
+    /// What V1–V6 found when it was last verified.
+    #[must_use]
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+
+    /// GTS type ids of the facts it reads.
+    pub fn facts(&self) -> impl Iterator<Item = &str> {
+        self.plan.iter().map(|e| &*e.fact)
+    }
+
     /// The same compiled implementation under a new store version: for a
     /// new version whose Rego did not change, so nothing is recompiled.
     #[must_use]
@@ -197,6 +269,8 @@ impl Prepared {
             version,
             document: Arc::clone(&self.document),
             plan: Arc::clone(&self.plan),
+            report: Arc::clone(&self.report),
+            source: Arc::clone(&self.source),
         }
     }
 }
@@ -226,10 +300,11 @@ pub struct ActiveImplementation {
 
 type ActiveSet = HashMap<&'static str, Arc<Prepared>>;
 
-struct Planned {
-    alias: &'static str,
+struct Planned<'p> {
+    entry: &'p PlanEntry,
+    /// Canonical key.
+    key: String,
     requirement: Requirement,
-    need: Need,
 }
 
 /// Cache counters per fact type.
@@ -276,6 +351,7 @@ pub struct PolicyRuntime {
     config: RuntimeConfig,
     facts: FactRegistry,
     contracts: HashMap<&'static str, &'static PolicyDescriptor>,
+    catalog: ArcSwap<Catalog>,
     active: ArcSwap<ActiveSet>,
 }
 
@@ -297,7 +373,8 @@ impl PolicyRuntime {
     /// # Errors
     ///
     /// [`WiringError::DuplicatePolicy`] if two linked types claim one
-    /// contract.
+    /// contract; [`WiringError::Catalog`] if a linked GTS declaration is
+    /// malformed.
     pub fn new(config: RuntimeConfig) -> Result<Self, WiringError> {
         let mut contracts = HashMap::new();
         let mut problems = Vec::new();
@@ -307,15 +384,21 @@ impl PolicyRuntime {
             }
         }
         WiringError::collect(problems)?;
+        let catalog =
+            crate::gts::linked_catalog().map_err(|e| WiringError::Catalog(e.to_string()))?;
         Ok(Self {
             config,
             facts: FactRegistry::default(),
             contracts,
+            catalog: ArcSwap::from_pointee(catalog),
             active: ArcSwap::from_pointee(HashMap::new()),
         })
     }
 
     /// Registers the provider of fact `F` and returns its push channel.
+    /// Register before implementations are prepared (in the owning gear's
+    /// `init`): a plan reads a locally served fact no looser than its
+    /// provider's default only if the provider was there when it was built.
     ///
     /// # Errors
     ///
@@ -341,15 +424,32 @@ impl PolicyRuntime {
         self.contracts.contains_key(contract)
     }
 
-    /// Compiles and validates `implementation` of `contract`: the Rego must
-    /// compile, pass the builtin screens, and read only the facts the
-    /// contract declares. Nothing becomes active.
+    /// The fact and contract schemas implementations are checked against:
+    /// the linked ones until `pbac-runtime` installs the registry's.
+    #[must_use]
+    pub fn catalog(&self) -> Arc<Catalog> {
+        self.catalog.load_full()
+    }
+
+    fn verify_options(&self) -> pbac_verify::Options {
+        pbac_verify::Options {
+            // Verification runs off the hot path, in debug builds too.
+            eval_budget: self.config.eval_budget.max(Duration::from_millis(100)),
+            min_coverage: self.config.min_coverage,
+        }
+    }
+
+    /// Compiles `implementation` of `contract` and runs V1–V6 against the
+    /// current catalog: it must compile, pass the builtin screens, read only
+    /// fields the fact and request schemas have, reproduce the contract's
+    /// examples, pass its own tests and stay defined on generated fact
+    /// values. Nothing becomes active.
     ///
     /// # Errors
     ///
     /// - [`WiringError::UnknownContract`] if `contract` is not linked;
-    /// - [`WiringError::Compile`], [`WiringError::UndeclaredFact`],
-    ///   [`WiringError::DynamicFactAccess`] for a bad implementation.
+    /// - [`WiringError::Compile`] or [`WiringError::Verification`] for a bad
+    ///   implementation.
     pub fn prepare(
         &self,
         contract: &str,
@@ -359,64 +459,108 @@ impl PolicyRuntime {
             .contracts
             .get(contract)
             .ok_or_else(|| WiringError::UnknownContract(contract.to_owned()))?;
-        let document = compile_screened(
-            &RegoBackend::new(),
-            &implementation.instance,
-            &implementation.rego,
-            &implementation.entrypoint,
-        )
-        .map_err(|e| WiringError::Compile {
-            policy: implementation.instance.clone(),
-            message: e.to_string(),
-        })?;
-        check_fact_reads(
-            descriptor,
-            &implementation.instance,
-            document.referenced_input_paths(),
-        )?;
-        let validate = || -> Result<(), String> {
-            let doc = (descriptor.document)();
-            if doc.deny_inputs.is_empty() {
-                return Err("missing SDK deny examples".into());
-            }
-            for (input, expected) in std::iter::once((doc.allow_input, true))
-                .chain(doc.deny_inputs.into_iter().map(|v| (v, false)))
-            {
-                let ctx = EvaluationContext::new(input, OffsetDateTime::now_utc())
-                    .map_err(|e| e.to_string())?;
-                let value = EvaluationBudget::new(self.config.eval_budget)
-                    .evaluate(document.as_ref(), &ctx)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("undefined decision")?;
-                let allowed = (descriptor.decode)(value).map_err(|e| e.to_string())?;
-                if allowed != expected {
-                    return Err(format!("contract example expected allow={expected}"));
-                }
-            }
-            Ok(())
+        let catalog = self.catalog.load();
+        let source = ImplementationDoc {
+            id: implementation.instance.clone(),
+            contract: descriptor.contract.to_owned(),
+            rego: implementation.rego.clone(),
+            entrypoint: implementation.entrypoint.clone(),
+            tests: implementation.tests.clone(),
         };
-        validate().map_err(|message| WiringError::Compile {
-            policy: implementation.instance.clone(),
-            message,
-        })?;
-        let plan = descriptor
-            .facts
-            .iter()
-            .map(|decl| PlanEntry {
-                alias: decl.alias,
-                fact_type: decl.type_id(),
-                source: decl.source,
-                base: decl.requirement(),
-            })
-            .collect();
+        let decode = |value: Value| (descriptor.decode)(value).map_err(|e| e.to_string());
+        let verified =
+            pbac_verify::verify(&catalog, &source, &self.verify_options(), Some(&decode)).map_err(
+                |e| WiringError::Compile {
+                    policy: implementation.instance.clone(),
+                    message: e.message,
+                },
+            )?;
+        self.finish(
+            descriptor,
+            &catalog,
+            Arc::new(source),
+            verified.document,
+            verified.report,
+            implementation.version,
+        )
+    }
+
+    /// Runs V1–V6 for an already prepared implementation against `catalog`
+    /// (e.g. after a fact it reads got a new revision), without compiling
+    /// it again. On success the result carries the new plan.
+    ///
+    /// # Errors
+    ///
+    /// [`WiringError::Verification`] with every finding that blocks it.
+    pub fn reverify(
+        &self,
+        prepared: &Prepared,
+        catalog: &Catalog,
+    ) -> Result<Prepared, WiringError> {
+        let descriptor = prepared.descriptor;
+        let decode = |value: Value| (descriptor.decode)(value).map_err(|e| e.to_string());
+        let report = pbac_verify::check(
+            catalog,
+            &prepared.source,
+            prepared.document.as_ref(),
+            &self.verify_options(),
+            Some(&decode),
+        );
+        self.finish(
+            descriptor,
+            catalog,
+            Arc::clone(&prepared.source),
+            Arc::clone(&prepared.document),
+            report,
+            prepared.version,
+        )
+    }
+
+    fn finish(
+        &self,
+        descriptor: &'static PolicyDescriptor,
+        catalog: &Catalog,
+        source: Arc<ImplementationDoc>,
+        document: Arc<dyn CompiledDocument>,
+        report: Report,
+        version: u64,
+    ) -> Result<Prepared, WiringError> {
+        if !report.is_ok() {
+            return Err(WiringError::Verification {
+                policy: source.id.clone(),
+                message: report.summary(),
+            });
+        }
+        for warning in report.warnings() {
+            tracing::warn!(implementation = %source.id, %warning, "policy implementation verified with a warning");
+        }
+        let contract = catalog
+            .contracts
+            .get(descriptor.contract)
+            .ok_or_else(|| WiringError::UnknownContract(descriptor.contract.to_owned()))?;
         Ok(Prepared {
             descriptor,
-            implementation: Arc::from(implementation.instance.as_str()),
-            digest: policy_digest(&implementation.entrypoint, &implementation.rego),
-            version: implementation.version,
+            implementation: Arc::from(source.id.as_str()),
+            digest: policy_digest(&source.entrypoint, &source.rego),
+            version,
             document,
-            plan,
+            plan: plan_of(contract, catalog, &self.facts),
+            report: Arc::new(report),
+            source,
         })
+    }
+
+    /// `prepared` with its plan rebuilt from `catalog`, without verifying it:
+    /// for an implementation that stays enforced although it fails its
+    /// checks, so that at least its facts are read as fresh as the registry
+    /// now demands.
+    #[must_use]
+    pub fn replan(&self, prepared: &Prepared, catalog: &Catalog) -> Prepared {
+        let mut replanned = prepared.with_version(prepared.version);
+        if let Some(contract) = catalog.contracts.get(prepared.contract()) {
+            replanned.plan = plan_of(contract, catalog, &self.facts);
+        }
+        replanned
     }
 
     /// Current compiled artifact, for reuse during manifest verification.
@@ -459,11 +603,16 @@ impl PolicyRuntime {
                     contract: descriptor.contract.to_owned(),
                 });
             }
-            for decl in descriptor.facts {
-                if !self.facts.contains(decl.type_id()) {
+            let catalog = self.catalog.load();
+            let Some(contract) = catalog.contracts.get(descriptor.contract) else {
+                problems.push(WiringError::UnknownContract(descriptor.contract.to_owned()));
+                continue;
+            };
+            for binding in &contract.facts {
+                if !self.facts.contains(&binding.fact) {
                     problems.push(WiringError::MissingProvider {
                         policy: descriptor.contract.to_owned(),
-                        fact: decl.full_name(),
+                        fact: pbac_verify::fact_name(&binding.fact),
                     });
                 }
             }
@@ -509,29 +658,33 @@ impl PolicyRuntime {
         options: &CheckOptions,
     ) -> Result<Verdict<P::Decision>, PdpError> {
         let started = std::time::Instant::now();
-        let (policy, plan) = self.plan(ctx, request, options)?;
+        let (policy, input) = self.begin(ctx, request)?;
+        let plan = plan(&policy, &input, options)?;
         let now = tokio::time::Instant::now();
         let resolved = plan
             .iter()
-            .map(
-                |p| match p.need.request.lookup(&self.facts, &p.requirement, now) {
-                    Ok(cached) => {
-                        let source = cached.hit_source();
-                        Ok((cached, source))
-                    }
-                    Err(LookupError::NoProvider) => Err(PdpError::NoProvider {
-                        fact: p.need.request.fact_name(),
-                    }),
-                    Err(LookupError::Miss(reason)) => Err(PdpError::NotLocallySatisfiable(Miss {
-                        fact: p.need.request.fact_name(),
-                        alias: p.alias,
-                        key: p.need.request.key_repr(),
-                        reason,
-                    })),
-                },
-            )
-            .collect::<Result<Vec<_>, _>>()?;
-        self.decide(ctx, request, &policy, &plan, resolved, started.elapsed())
+            .map(|p| {
+                let cache = self
+                    .facts
+                    .get(&p.entry.fact)
+                    .ok_or_else(|| PdpError::NoProvider {
+                        fact: p.entry.name.to_string(),
+                    })?;
+                let cached = cache
+                    .lookup(&p.key, &p.requirement, now)
+                    .map_err(|reason| {
+                        PdpError::NotLocallySatisfiable(Miss {
+                            fact: p.entry.name.to_string(),
+                            alias: p.entry.alias.to_string(),
+                            key: key_repr(&p.key),
+                            reason,
+                        })
+                    })?;
+                let source = cached.hit_source();
+                Ok((cached, source))
+            })
+            .collect::<Result<Vec<_>, PdpError>>()?;
+        self.decide::<P>(&policy, input, &plan, resolved, started.elapsed())
     }
 
     /// Resolves the facts `request` needs, warming the cache for a later
@@ -545,12 +698,9 @@ impl PolicyRuntime {
         ctx: &SecurityContext,
         request: &P,
     ) -> Result<(), PdpError> {
-        let (_, plan) = self.plan(ctx, request, &CheckOptions::new())?;
-        try_join_all(
-            plan.iter()
-                .map(|p| p.need.request.resolve(&self.facts, p.requirement)),
-        )
-        .await?;
+        let (policy, input) = self.begin(ctx, request)?;
+        let plan = plan(&policy, &input, &CheckOptions::new())?;
+        self.resolve_all(&plan).await?;
         Ok(())
     }
 
@@ -562,6 +712,19 @@ impl PolicyRuntime {
         }
     }
 
+    async fn resolve_all(&self, plan: &[Planned<'_>]) -> Result<Vec<Resolved>, PdpError> {
+        try_join_all(plan.iter().map(|p| async move {
+            let cache = self
+                .facts
+                .get(&p.entry.fact)
+                .ok_or_else(|| PdpError::NoProvider {
+                    fact: p.entry.name.to_string(),
+                })?;
+            cache.resolve(&p.key, &p.requirement).await
+        }))
+        .await
+    }
+
     async fn decide_resolving<P: Policy>(
         &self,
         ctx: &SecurityContext,
@@ -569,23 +732,14 @@ impl PolicyRuntime {
         options: &CheckOptions,
     ) -> Result<Verdict<P::Decision>, PdpError> {
         let started = std::time::Instant::now();
-        let (policy, plan) = self.plan(ctx, request, options)?;
-        let resolved = try_join_all(
-            plan.iter()
-                .map(|p| p.need.request.resolve(&self.facts, p.requirement)),
-        )
-        .await?;
-        self.decide(ctx, request, &policy, &plan, resolved, started.elapsed())
+        let (policy, input) = self.begin(ctx, request)?;
+        let plan = plan(&policy, &input, options)?;
+        let resolved = self.resolve_all(&plan).await?;
+        self.decide::<P>(&policy, input, &plan, resolved, started.elapsed())
     }
 
-    /// Pairs the facts the request names with the contract's precomputed
-    /// plan; only the caller's demands are added per check.
-    fn plan<P: Policy>(
-        &self,
-        ctx: &SecurityContext,
-        request: &P,
-        options: &CheckOptions,
-    ) -> Result<(Arc<Prepared>, Vec<Planned>), PdpError> {
+    /// The active implementation of `P` and the input without facts.
+    fn begin<P: Policy>(&self, ctx: &SecurityContext, request: &P) -> Result<Begun, PdpError> {
         if ctx.is_anonymous() {
             return Err(PdpError::AnonymousSubject);
         }
@@ -595,78 +749,46 @@ impl PolicyRuntime {
             .get(P::CONTRACT)
             .cloned()
             .ok_or(PdpError::NoActiveImplementation(P::CONTRACT))?;
-
-        let mut needs = FactNeeds::default();
-        request.facts(ctx, &mut needs);
-        if needs.items.len() != policy.plan.len() {
-            return Err(PdpError::Input(format!(
-                "`{}` named {} facts but declares {}",
-                P::CONTRACT,
-                needs.items.len(),
-                policy.plan.len()
-            )));
-        }
-        let planned = needs
-            .items
-            .into_iter()
-            .zip(policy.plan.iter())
-            .map(|(need, entry)| {
-                if need.alias != entry.alias || need.request.fact_type() != entry.fact_type {
-                    return Err(PdpError::Input(format!(
-                        "`{}` named fact `{}` as `{}`, out of declaration order",
-                        P::CONTRACT,
-                        need.request.fact_name(),
-                        need.alias
-                    )));
-                }
-                Ok(Planned {
-                    alias: entry.alias,
-                    requirement: options.apply(entry),
-                    need,
-                })
-            })
-            .collect::<Result<Vec<_>, PdpError>>()?;
-        Ok((policy, planned))
+        Ok((policy, authzen_input(ctx, request)?))
     }
 
     fn decide<P: Policy>(
         &self,
-        ctx: &SecurityContext,
-        request: &P,
         policy: &Prepared,
-        plan: &[Planned],
+        mut input: Map<String, Value>,
+        plan: &[Planned<'_>],
         resolved: Vec<Resolved>,
         resolve_time: Duration,
     ) -> Result<Verdict<P::Decision>, PdpError> {
         let now = tokio::time::Instant::now();
-        let mut facts = Map::with_capacity(plan.len());
+        let mut facts = Map::new();
         let mut uses = Vec::with_capacity(plan.len());
         for (planned, (cached, source)) in plan.iter().zip(resolved) {
-            if source != crate::FactSource::Fetch
+            if source != FactSource::Fetch
                 && let Err(reason) = planned.requirement.admits(cached.age(now), cached.revision)
             {
                 return Err(Miss {
-                    fact: planned.need.request.fact_name(),
-                    alias: planned.alias,
-                    key: planned.need.request.key_repr(),
+                    fact: planned.entry.name.to_string(),
+                    alias: planned.entry.alias.to_string(),
+                    key: key_repr(&planned.key),
                     reason,
                 }
                 .into());
             }
-            facts.insert(planned.alias.to_owned(), cached.json.clone());
+            facts.insert(planned.entry.alias.to_string(), cached.json.clone());
             uses.push(FactUse {
-                alias: planned.alias,
-                fact: planned.need.request.fact_name(),
-                key: planned.need.request.key_repr(),
+                alias: planned.entry.alias.to_string(),
+                fact: planned.entry.name.to_string(),
+                key: key_repr(&planned.key),
                 revision: cached.revision,
                 age: cached.age(now),
                 source,
                 requirement: planned.requirement,
             });
         }
+        input.insert("facts".to_owned(), Value::Object(facts));
 
-        let input = authzen_input(ctx, request, facts)?;
-        let eval_ctx = EvaluationContext::new(input, OffsetDateTime::now_utc())
+        let eval_ctx = EvaluationContext::new(Value::Object(input), OffsetDateTime::now_utc())
             .map_err(|e| PdpError::Input(e.to_string()))?;
         let eval_started = std::time::Instant::now();
         let mut budget = EvaluationBudget::new(self.config.eval_budget);
@@ -702,15 +824,48 @@ impl PolicyRuntime {
     }
 }
 
-/// `input` shaped like an AuthZEN evaluation request, plus the resolved
-/// facts (what an AuthZEN PDP would look up through its PIPs).
+/// Pairs the contract's precomputed plan with this request's keys, read
+/// from the input by path; only the caller's demands are added per check.
+fn plan<'p>(
+    policy: &'p Prepared,
+    input: &Map<String, Value>,
+    options: &CheckOptions,
+) -> Result<Vec<Planned<'p>>, PdpError> {
+    policy
+        .plan
+        .iter()
+        .map(|entry| {
+            let mut segments = entry.key.iter();
+            let first = segments.next().and_then(|s| input.get(s));
+            let key = segments
+                .try_fold(first, |node, segment| Some(node?.get(segment)))
+                .flatten()
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| {
+                    PdpError::Input(format!(
+                        "no key for fact `{}` at `{}`",
+                        entry.alias,
+                        entry.key.join(".")
+                    ))
+                })?;
+            Ok(Planned {
+                entry,
+                key: canonical_key(key),
+                requirement: options.apply(entry),
+            })
+        })
+        .collect()
+}
+
+/// `input` shaped like an AuthZEN evaluation request; the resolved facts
+/// (what an AuthZEN PDP would look up through its PIPs) are added under
+/// `facts` once resolved.
 fn authzen_input<P: Policy>(
     ctx: &SecurityContext,
     request: &P,
-    facts: Map<String, Value>,
-) -> Result<Value, PdpError> {
+) -> Result<Map<String, Value>, PdpError> {
     let properties = serde_json::to_value(request).map_err(|e| PdpError::Input(e.to_string()))?;
-    let mut input = Map::with_capacity(4);
+    let mut input = Map::new();
     input.insert(
         "subject".to_owned(),
         json!({
@@ -728,56 +883,7 @@ fn authzen_input<P: Policy>(
             "properties": properties,
         }),
     );
-    // Moved, not cloned: `json!` would serialize the map a second time.
-    input.insert("facts".to_owned(), Value::Object(facts));
-    Ok(Value::Object(input))
-}
-
-fn check_fact_reads(
-    descriptor: &PolicyDescriptor,
-    implementation: &str,
-    paths: &std::collections::BTreeSet<String>,
-) -> Result<(), WiringError> {
-    let mut read = std::collections::BTreeSet::new();
-    for path in paths {
-        let mut segments = path.split('.');
-        if segments.next() != Some("facts") {
-            continue;
-        }
-        let Some(alias) = segments.next() else {
-            return Err(WiringError::DynamicFactAccess {
-                policy: implementation.to_owned(),
-            });
-        };
-        let Some(decl) = descriptor.facts.iter().find(|d| d.alias == alias) else {
-            return Err(WiringError::UndeclaredFact {
-                policy: implementation.to_owned(),
-                alias: alias.to_owned(),
-            });
-        };
-        if let Some(field) = segments.next()
-            && !decl.fields.is_empty()
-            && !decl.fields.contains(&field)
-        {
-            return Err(WiringError::UnknownFactField {
-                policy: implementation.to_owned(),
-                alias: alias.to_owned(),
-                field: field.to_owned(),
-            });
-        }
-        read.insert(alias);
-    }
-    for decl in descriptor.facts {
-        if !read.contains(decl.alias) {
-            tracing::warn!(
-                contract = descriptor.contract,
-                implementation,
-                alias = decl.alias,
-                "declared fact is never read by this implementation; every check still resolves it"
-            );
-        }
-    }
-    Ok(())
+    Ok(input)
 }
 
 /// What a [`PolicyCall`] turns its verdict into. Sealed: the intents are

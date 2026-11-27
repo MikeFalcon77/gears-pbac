@@ -1,0 +1,18 @@
+[
+  {
+    "name": "developer_on_premium",
+    "allow": true,
+    "input": {
+      "subject": {"type": "user", "id": "00000000-0000-0000-0000-000000000002", "properties": {"tenant_id": "00000000-0000-0000-0000-000000000001"}},
+      "action": {"name": "use"},
+      "resource": {"type": "models.model", "id": "pro", "properties": {"model_id": "pro", "requested_tokens": 128}},
+      "facts": {
+        "user": {"tenant_id": "00000000-0000-0000-0000-000000000001", "role_ids": ["developer"]},
+        "model": {"tier": "premium", "enabled": true, "allowed_roles": ["developer"], "limits": {"max_output_tokens": 8192}}
+      }
+    }
+  },
+  {"name": "model_disabled", "allow": false, "patch": {"facts.model.enabled": false}},
+  {"name": "foreign_tenant", "allow": false, "patch": {"facts.user.tenant_id": "00000000-0000-0000-0000-000000000003"}},
+  {"name": "no_role", "allow": false, "patch": {"facts.user.role_ids": []}}
+]

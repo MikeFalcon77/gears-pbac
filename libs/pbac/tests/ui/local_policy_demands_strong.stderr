@@ -1,5 +1,5 @@
 error: a `local` policy cannot demand `strong` consistency: it would always need I/O
-  --> tests/ui/local_policy_demands_strong.rs:18:57
-   |
-18 | #[policy(fact(profile: Profile = subject, consistency = strong))]
-   |                                                         ^^^^^^
+ --> tests/ui/local_policy_demands_strong.rs:7:76
+  |
+7 | #[policy(fact(profile = "cf.ui._.profile.v1", key = subject, consistency = strong))]
+  |                                                                            ^^^^^^

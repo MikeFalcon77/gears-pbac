@@ -92,8 +92,8 @@ async fn chat_caps_a_model_grant_at_the_requested_tokens() {
     let h = boot_registry(3_600_000).await;
     let base = template(&h).await;
     let rego = base["rego"].as_str().unwrap().replace(
-        "min([input.resource.properties.requested_tokens, input.facts.model.max_output_tokens])",
-        "input.facts.model.max_output_tokens",
+        "min([input.resource.properties.requested_tokens, input.facts.model.limits.max_output_tokens])",
+        "input.facts.model.limits.max_output_tokens",
     );
     publish(
         &*h.registry,

@@ -44,7 +44,7 @@ impl fmt::Display for FactSource {
 #[derive(Debug, Clone)]
 pub struct FactUse {
     /// `input.facts.<alias>`.
-    pub alias: &'static str,
+    pub alias: String,
     /// Full fact name, `source.name`.
     pub fact: String,
     /// Debug rendering of the key.

@@ -25,14 +25,13 @@
 
 #![forbid(unsafe_code)]
 
-toolkit_gts::declare_gts_inventory!();
-
 mod cache;
 mod consistency;
 mod error;
 mod evidence;
 mod fact;
 pub mod gts;
+mod linked;
 mod policy;
 mod runtime;
 
@@ -40,48 +39,92 @@ pub use cache::{FactSink, FactStats};
 pub use consistency::{Consistency, ConsistencyToken, Requirement, Revision};
 pub use error::{CheckError, Miss, MissReason, PdpError, WiringError};
 pub use evidence::{Denied, Evidence, FactSource, FactUse, Permit, Verdict};
-pub use fact::{CachedFact, Fact, FactDecl, FactProvider, ProviderError, Versioned, fact_name};
-pub use policy::{
-    ContractDocument, Decision, FactNeeds, LocalPolicy, Policy, PolicyDecision, PolicyDescriptor,
+pub use fact::{
+    CachedFact, ErasedProvider, Fact, FactDecl, FactProvider, ProviderError, Versioned,
+    canonical_key, fact_name,
 };
+pub use pbac_verify as verify;
+pub use policy::{Decision, LocalPolicy, Policy, PolicyDecision, PolicyDescriptor};
 pub use runtime::{
     ActiveImplementation, Check, CheckOptions, Enforce, Evaluate, Implementation, Inspect, Intent,
     PolicyAdmin, PolicyCall, PolicyRuntime, Prepared, RuntimeConfig, RuntimeStats, policy_digest,
 };
 
-/// Derives [`Fact`] (and [`CachedFact`] unless the fact is `strong`).
+/// Derives [`Fact`] (and [`CachedFact`] unless the fact is `strong`), and
+/// publishes the fact's GTS type: its value schema (object levels closed),
+/// key schema and freshness.
 ///
 /// ```ignore
-/// #[derive(Debug, Clone, Serialize, Deserialize, pbac::Fact)]
-/// #[fact(source = "accounts", name = "user_profile", key = UserId, max_staleness = "30s")]
+/// #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, pbac::Fact)]
+/// #[fact(id = "cf.accounts._.user_profile.v1", key = UserId, max_staleness = "30s")]
 /// pub struct UserProfile { /* ... */ }
 ///
-/// #[derive(Debug, Clone, Serialize, Deserialize, pbac::Fact)]
-/// #[fact(source = "accounts", name = "user_lockout", key = UserId, strong)]
+/// #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, pbac::Fact)]
+/// #[fact(id = "cf.accounts._.user_lockout.v1", key = UserId, strong)]
 /// pub struct UserLockout { pub locked: bool }
 /// ```
+///
+/// `id` is the fact's own GTS segment, major-only: a compatible change is a
+/// new revision of the same id, an incompatible one a new major.
 pub use pbac_macros::Fact;
 
-/// Derives [`Policy`] for a request type and registers its contract with
-/// the runtime.
+/// Derives [`Policy`] for a request type, registers it with the runtime and
+/// publishes the contract's GTS type.
 ///
 /// ```ignore
-/// #[derive(Debug, Serialize, pbac::Policy)]
-/// #[policy(contract = UseModelPolicyV1, action = "use", resource = "models.model",
-///          decision = UseModelDecision, document = contract_document, local)]
-/// #[policy(fact(user: UserProfile = subject))]
-/// #[policy(fact(model: ModelCard = model_id))]
+/// #[derive(Debug, Serialize, JsonSchema, pbac::Policy)]
+/// #[policy(contract = "cf.models._.use_model.v1", action = "use", resource = "models.model",
+///          decision = UseModelDecision, local, examples = "policies/use_model.examples.json")]
+/// #[policy(fact(user = "cf.accounts._.user_profile.v1", key = subject))]   // another gear's fact: by GTS id
+/// #[policy(fact(model = ModelCard, key = model_id))]                        // own fact: by Rust type
 /// pub struct UseModel { #[policy(resource_id)] pub model_id: ModelId, pub requested_tokens: u32 }
 /// ```
 ///
-/// - `contract` is the GTS contract type (derived from [`gts::PolicyV1`]), or
-///   its id as a string literal. The Rego lives in instances of that type.
+/// - `contract` is the contract's own GTS segment, major-only.
 /// - `decision` defaults to [`Decision`].
-/// - `fact(alias: Type = subject | tenant | field [, consistency = strong | "5s"])`
-///   declares a fact and how its key is derived.
+/// - `fact(alias = "gts segment" | Type, key = subject | tenant | field
+///   [, consistency = strong | "5s"])` declares a fact and where its key
+///   comes from. A fact named by type is checked at compile time; one named
+///   by id at load time.
+/// - `examples` is a JSON file next to the Rego, relative to the crate.
 /// - `local` claims the policy never needs I/O: it implements
-///   [`LocalPolicy`], and naming a live fact becomes a compile error.
+///   [`LocalPolicy`]; naming a live fact by type is a compile error, by id a
+///   load error (V6).
 pub use pbac_macros::Policy;
+
+/// Ships a default implementation of a contract as a GTS instance.
+///
+/// ```ignore
+/// pbac::implementation! {
+///     pub const USE_MODEL_DEFAULT = "gts.cf.pbac._.policy.v1~cf.models._.use_model.v1~cf.models._.default.v1",
+///     contract: "gts.cf.pbac._.policy.v1~cf.models._.use_model.v1~",
+///     rego: include_str!("../policies/use_model.rego"),
+///     tests: include_str!("../policies/use_model_test.rego"),
+/// }
+/// ```
+#[macro_export]
+macro_rules! implementation {
+    (
+        $vis:vis const $name:ident = $id:literal,
+        contract: $contract:literal,
+        rego: $rego:expr,
+        tests: $tests:expr $(,)?
+    ) => {
+        $vis const $name: &str = $id;
+        const _: () = {
+            fn payload() -> $crate::__private::Value {
+                $crate::gts::implementation_payload($id, $contract, $rego, ::core::option::Option::Some($tests))
+            }
+            $crate::__private::toolkit_gts::inventory::submit! {
+                $crate::__private::toolkit_gts::InventoryInstance {
+                    type_id: $contract,
+                    instance_id: $id,
+                    payload_fn: payload,
+                }
+            }
+        };
+    };
+}
 
 pub use toolkit_security::SecurityContext;
 
@@ -89,6 +132,8 @@ pub use toolkit_security::SecurityContext;
 pub mod __private {
     pub use ::gts;
     pub use inventory;
+    pub use schemars;
     pub use serde_json::Value;
+    pub use toolkit_gts;
     pub use toolkit_security::SecurityContext;
 }

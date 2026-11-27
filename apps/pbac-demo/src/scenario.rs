@@ -7,12 +7,16 @@ use accounts::seed::{ALICE, BOB, CAROL, TENANT_ACME};
 use accounts_sdk::{OpenSession, Role};
 use chat_sdk::SendMessage;
 use models::seed::{LITE, PRO};
-use models_sdk::{USE_MODEL_DEFAULT, UseModel, UseModelDecision};
+use models_sdk::{USE_MODEL_DEFAULT, USE_MODEL_V2_DEFAULT, UseModel, UseModelDecision, UseModelV2};
+use pbac::verify::{Catalog, Options};
 use pbac::{CheckOptions, Consistency, FactSource, PdpError, Policy, Verdict};
 use pbac_runtime::PolicyChange;
 use serde_json::{Value, json};
 
-use crate::harness::{Harness, PublishError, delete_instance, publish, read_instance, subject};
+use crate::harness::{
+    Harness, PublishError, delete_dry_run, delete_instance, publish, read_instance, read_type,
+    revise, subject,
+};
 
 /// Implementation ids used by the demo. Like every GTS id here, they are
 /// examples.
@@ -24,6 +28,19 @@ pub const BILLING_IMPL: &str =
 /// An implementation document with a field the schema does not allow.
 pub const MALFORMED_IMPL: &str =
     "gts.cf.pbac._.policy.v1~cf.models._.use_model.v1~cf.pbac_demo._.malformed.v1";
+/// The accounts profile fact, first major.
+pub const USER_PROFILE_V1: &str = "gts.cf.pbac._.fact.v1~cf.accounts._.user_profile.v1~";
+/// Its second major (`roles` renamed to `role_ids`).
+pub const USER_PROFILE_V2: &str = "gts.cf.pbac._.fact.v1~cf.accounts._.user_profile.v2~";
+/// An implementation reading a misspelled top-level fact field.
+pub const TYPO_IMPL: &str =
+    "gts.cf.pbac._.policy.v1~cf.models._.use_model.v1~cf.pbac_demo._.typo.v1";
+/// An implementation reading a misspelled nested fact field.
+pub const NESTED_TYPO_IMPL: &str =
+    "gts.cf.pbac._.policy.v1~cf.models._.use_model.v1~cf.pbac_demo._.nested_typo.v1";
+/// A capped implementation of the v2 contract.
+pub const STRICT_V2_IMPL: &str =
+    "gts.cf.pbac._.policy.v1~cf.models._.use_model.v2~cf.pbac_demo._.strict.v1";
 /// Stand-in for the topic types-registry events would come on (an example).
 pub const REGISTRY_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.types_registry._.entities.v1";
 
@@ -31,8 +48,8 @@ pub const REGISTRY_TOPIC: &str = "gts.cf.core.events.topic.v1~cf.types_registry.
 #[must_use]
 pub fn capped_use_model(cap: u32) -> String {
     include_str!("../../../gears/models/models-sdk/policies/use_model.rego").replace(
-        "input.facts.model.max_output_tokens])",
-        &format!("input.facts.model.max_output_tokens, {cap}])"),
+        "input.facts.model.limits.max_output_tokens])",
+        &format!("input.facts.model.limits.max_output_tokens, {cap}])"),
     )
 }
 
@@ -113,6 +130,10 @@ pub async fn run(h: &Harness, event_delay: Duration) -> anyhow::Result<()> {
     live_fact(h).await?;
     caller_tightening(h).await?;
     implementation_lifecycle(h).await?;
+    compatible_fact_revision(h).await?;
+    incompatible_fact_revision(h).await?;
+    second_major(h).await?;
+    typos_never_activate(h).await?;
     Ok(())
 }
 
@@ -143,6 +164,7 @@ async fn hot_path_through_chat(h: &Harness) -> anyhow::Result<()> {
     let alice = subject(ALICE, TENANT_ACME)?;
     let session = h.chat.open_session(&alice).await?;
     let before = h.pdp.stats().provider_calls();
+    let live_before = h.pdp.stats().fact("accounts.user_lockout").provider_calls;
     let started = Instant::now();
     for i in 0..1_000 {
         h.chat
@@ -157,10 +179,17 @@ async fn hot_path_through_chat(h: &Harness) -> anyhow::Result<()> {
             )
             .await?;
     }
+    let calls = h.pdp.stats().provider_calls().saturating_sub(before);
+    let live = h
+        .pdp
+        .stats()
+        .fact("accounts.user_lockout")
+        .provider_calls
+        .saturating_sub(live_before);
     println!(
-        "1000 messages in {}ms; provider calls: {}",
+        "1000 messages in {}ms; provider calls: {calls} (live lockout guard: {live}, cached facts: {})",
         started.elapsed().as_millis(),
-        h.pdp.stats().provider_calls().saturating_sub(before)
+        calls.saturating_sub(live)
     );
     Ok(())
 }
@@ -441,7 +470,7 @@ async fn implementation_lifecycle(h: &Harness) -> anyhow::Result<()> {
             "    rejected {}@v{}: {}",
             short(&rejection.instance),
             rejection.version,
-            rejection.reason
+            first_finding(&rejection.reason)
         );
     }
     println!("    still active: {}", short(&current().0));
@@ -466,6 +495,263 @@ async fn implementation_lifecycle(h: &Harness) -> anyhow::Result<()> {
     );
     println!("sync totals: {}", sync_stats(h));
     Ok(())
+}
+
+/// The runtime's catalog (from types-registry) plus the active
+/// implementations, which is what `pbac-check` reads.
+async fn catalog_with_active(h: &Harness) -> anyhow::Result<Catalog> {
+    let mut catalog = (*h.pdp.catalog()).clone();
+    for active in h.pdp.active() {
+        let document = read_instance(&*h.registry, &active.implementation).await?;
+        catalog.insert(&active.implementation, &document)?;
+    }
+    Ok(catalog)
+}
+
+fn who(implementations: &std::collections::BTreeSet<String>) -> String {
+    if implementations.is_empty() {
+        return "nobody".to_owned();
+    }
+    implementations
+        .iter()
+        .map(|i| label(i))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+async fn compatible_fact_revision(h: &Harness) -> anyhow::Result<()> {
+    section(
+        8,
+        "accounts adds an optional field: a compatible revision of a fact",
+    );
+    let (mut document, version) = read_type(&*h.registry, USER_PROFILE_V1).await?;
+    document["allOf"][1]["properties"]["display_name"] =
+        json!({"type": ["string", "null"], "description": "Shown in UIs."});
+    let revised = revise(&*h.registry, USER_PROFILE_V1, document).await?;
+    println!(
+        "user_profile.v1~ + display_name   -> admitted by types-registry: revision {version} -> {revised}, same id"
+    );
+    let report = h
+        .sync
+        .handle(&PolicyChange::entity(USER_PROFILE_V1).at(REGISTRY_TOPIC, 0, 7))
+        .await?;
+    println!("change notice for the fact type -> runtime: {report}");
+    for health in h.sync.health().await {
+        println!(
+            "    {:<8} {}",
+            health.degraded.map_or("ok", |_| "DEGRADED"),
+            label(&health.implementation)
+        );
+    }
+    let readers = pbac::verify::readers(
+        &catalog_with_active(h).await?,
+        USER_PROFILE_V1,
+        &Options::default(),
+    );
+    println!("readers of user_profile.v1~:");
+    for (field, implementations) in &readers.fields {
+        println!("    {field:<13} <- {}", who(implementations));
+    }
+    Ok(())
+}
+
+async fn incompatible_fact_revision(h: &Harness) -> anyhow::Result<()> {
+    section(
+        9,
+        "Renaming `roles` in place: impact report, then admission refuses",
+    );
+    let (current, _) = read_type(&*h.registry, USER_PROFILE_V1).await?;
+    let mut renamed = current.clone();
+    let own = &mut renamed["allOf"][1];
+    if let Some(properties) = own["properties"].as_object_mut()
+        && let Some(roles) = properties.remove("roles")
+    {
+        properties.insert("role_ids".to_owned(), roles);
+    }
+    own["required"] = json!(["tenant_id", "role_ids"]);
+    let proposed = own.clone();
+    println!("pbac-check impact (in accounts' CI), with the proposed schema:");
+    for impact in pbac::verify::impact(
+        &catalog_with_active(h).await?,
+        USER_PROFILE_V1,
+        proposed,
+        &Options::default(),
+    ) {
+        let first = impact.report.errors().next().map(ToString::to_string);
+        println!(
+            "    {:<6} {:<21} {}",
+            if impact.breaks() { "BREAKS" } else { "ok" },
+            label(&impact.implementation),
+            first.unwrap_or_default()
+        );
+    }
+    match revise(&*h.registry, USER_PROFILE_V1, renamed).await {
+        Err(PublishError::Refused { reason, message }) => {
+            let detail = message.split(": ").last().unwrap_or(&message);
+            println!(
+                "publishing it anyway            -> refused by types-registry ({reason}): {detail}"
+            );
+        }
+        Err(other) => return Err(other.into()),
+        Ok(_) => println!("publishing it anyway            -> admitted (UNEXPECTED)"),
+    }
+    Ok(())
+}
+
+async fn second_major(h: &Harness) -> anyhow::Result<()> {
+    section(
+        10,
+        "An incompatible change is a new major: user_profile.v2~ next to v1",
+    );
+    let alice = subject(ALICE, TENANT_ACME)?;
+    let (v1, v2) = (
+        UseModel {
+            model_id: PRO.into(),
+            requested_tokens: 2_000,
+        },
+        UseModelV2 {
+            model_id: PRO.into(),
+            requested_tokens: 2_000,
+        },
+    );
+    let old = h.pdp.evaluate(&alice, &v1).await?;
+    let new = h.pdp.evaluate(&alice, &v2).await?;
+    println!(
+        "use_model.v1~ (reads user_profile.v1~) -> {}",
+        decision(&old)
+    );
+    println!(
+        "use_model.v2~ (reads user_profile.v2~) -> {}",
+        decision(&new)
+    );
+    println!(
+        "accounts serves both majors: v1 provider calls {}, v2 provider calls {}",
+        h.pdp.stats().fact("accounts.user_profile").provider_calls,
+        h.pdp
+            .stats()
+            .fact("accounts.user_profile.v2")
+            .provider_calls
+    );
+
+    // The operator switches use_model.v2~ to a new implementation.
+    let template = read_instance(&*h.registry, USE_MODEL_V2_DEFAULT).await?;
+    let rego = template["rego"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing v2 Rego"))?
+        .replace(
+            "input.facts.model.limits.max_output_tokens])",
+            "input.facts.model.limits.max_output_tokens, 512])",
+        );
+    publish(
+        &*h.registry,
+        STRICT_V2_IMPL,
+        implementation(&template, STRICT_V2_IMPL, &rego, 0),
+    )
+    .await?;
+    h.pin(UseModelV2::CONTRACT, STRICT_V2_IMPL, &rego).await?;
+    h.sync.reconcile_fresh().await?;
+    let new = h.pdp.evaluate(&alice, &v2).await?;
+    println!(
+        "manifest pins use_model.v2~ -> {}: {}",
+        short(&active_impl(h, UseModelV2::CONTRACT).unwrap_or_default().0),
+        decision(&new)
+    );
+
+    match delete_dry_run(&*h.registry, USER_PROFILE_V1).await {
+        Err(PublishError::Refused { reason, .. }) => println!(
+            "delete user_profile.v1~ (dry run) -> refused ({reason}): use_model.v1~ and open_session.v1~ still $ref it"
+        ),
+        Err(other) => return Err(other.into()),
+        Ok(()) => println!("delete user_profile.v1~ (dry run) -> allowed (UNEXPECTED)"),
+    }
+    match delete_dry_run(&*h.registry, USER_PROFILE_V2).await {
+        Err(PublishError::Refused { reason, .. }) => {
+            println!("delete user_profile.v2~ (dry run) -> refused ({reason})");
+        }
+        Err(other) => return Err(other.into()),
+        Ok(()) => println!("delete user_profile.v2~ (dry run) -> allowed (UNEXPECTED)"),
+    }
+    Ok(())
+}
+
+async fn typos_never_activate(h: &Harness) -> anyhow::Result<()> {
+    section(11, "A misspelled fact field never activates, at any depth");
+    let template = read_instance(&*h.registry, USE_MODEL_DEFAULT).await?;
+    let rego = template["rego"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing default Rego"))?
+        .to_owned();
+    for (id, from, to, sequence) in [
+        (
+            TYPO_IMPL,
+            "input.facts.user.roles",
+            "input.facts.user.rolez",
+            8,
+        ),
+        (
+            NESTED_TYPO_IMPL,
+            "limits.max_output_tokens",
+            "limits.max_output_tokenz",
+            9,
+        ),
+    ] {
+        publish(
+            &*h.registry,
+            id,
+            implementation(&template, id, &rego.replace(from, to), 0),
+        )
+        .await?;
+        h.sync
+            .handle(&PolicyChange::entity(id).at(REGISTRY_TOPIC, 0, sequence))
+            .await?;
+        let rejection = h
+            .sync
+            .rejected()
+            .await
+            .into_iter()
+            .find(|r| r.instance == id)
+            .map_or_else(|| "accepted (UNEXPECTED)".to_owned(), |r| r.reason);
+        println!(
+            "{:<30} -> refused: {}",
+            label(id),
+            first_finding(&rejection)
+        );
+        delete_instance(&*h.registry, id).await?;
+    }
+    println!(
+        "still active: {}",
+        short(&active_impl(h, UseModel::CONTRACT).unwrap_or_default().0)
+    );
+    Ok(())
+}
+
+/// `use_model/default` for an implementation id.
+fn label(implementation: &str) -> String {
+    let name = |segment: &str| {
+        let parts: Vec<&str> = segment.split('.').collect();
+        match parts.as_slice() {
+            [_, _, _, name, "v1"] => (*name).to_owned(),
+            [_, _, _, name, major] => format!("{name}.{major}"),
+            _ => segment.to_owned(),
+        }
+    };
+    let mut parts = implementation.rsplit('~');
+    let own = parts.next().map(name).unwrap_or_default();
+    let contract = parts.next().map(name).unwrap_or_default();
+    format!("{contract}/{own}")
+}
+
+/// The first finding of a rejection reason, and how many more there are.
+fn first_finding(reason: &str) -> String {
+    let body = reason
+        .split_once(" is refused: ")
+        .map_or(reason, |(_, rest)| rest);
+    let mut findings = body.split(" | ");
+    let first = findings.next().unwrap_or(body).to_owned();
+    match findings.count() {
+        0 => first,
+        more => format!("{first} (+{more} more)"),
+    }
 }
 
 fn short_contract(contract: &str) -> &str {
@@ -504,7 +790,7 @@ fn summary(samples: &mut [Duration]) -> String {
 ///
 /// Any failed check.
 pub async fn bench(h: &Harness, iterations: usize) -> anyhow::Result<()> {
-    section(8, "Latency of a warm decision");
+    section(12, "Latency of a warm decision");
     let alice = subject(ALICE, TENANT_ACME)?;
     let req = UseModel {
         model_id: LITE.into(),

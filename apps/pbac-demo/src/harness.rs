@@ -91,8 +91,8 @@ pub enum Store {
     Registry,
     /// `MockTypesRegistry`; no sync loop (drive [`PolicySync`] directly).
     Mock,
-    /// An empty `MockTypesRegistry`: no implementation for any contract, so
-    /// startup must refuse.
+    /// A `MockTypesRegistry` with every fact and contract type but no
+    /// implementation of any contract, so startup must refuse.
     EmptyMock,
 }
 
@@ -201,10 +201,21 @@ impl Harness {
 /// # Errors
 ///
 /// Any gear's lifecycle error.
-pub async fn boot(
+pub async fn boot(config: MapConfig, store: Store, with_models: bool) -> anyhow::Result<Harness> {
+    boot_with(config, store, with_models, |_| {}).await
+}
+
+/// [`boot`], with `tamper` applied to a mock registry after it is seeded
+/// (e.g. to make its contract disagree with the linked SDK).
+///
+/// # Errors
+///
+/// Any gear's lifecycle error.
+pub async fn boot_with(
     mut config: MapConfig,
     store: Store,
     with_models: bool,
+    tamper: impl FnOnce(&MockTypesRegistry),
 ) -> anyhow::Result<Harness> {
     let manifest_dir = tempfile::tempdir()?;
     let path = manifest_dir.path().join("manifest.json");
@@ -260,7 +271,13 @@ pub async fn boot(
             let mock = Arc::new(MockTypesRegistry::new());
             if store == Store::Mock {
                 mock.seed_inventory();
+            } else {
+                // Every type (facts, contracts), no implementation.
+                for entry in toolkit_gts::inventory::iter::<toolkit_gts::InventoryTypeSchema> {
+                    mock.seed(entry.type_id, serde_json::from_str(&(entry.schema_fn)())?);
+                }
             }
+            tamper(&mock);
             mock.install(&hub);
             mock_registry = Some(mock);
             None
@@ -417,6 +434,126 @@ async fn wait_for_operation(
         Ok(operation)
     })
     .await?
+}
+
+/// The current content and store version of type `id`.
+///
+/// # Errors
+///
+/// The type cannot be read.
+pub async fn read_type(
+    registry: &dyn PlatformTypesRegistryApi,
+    id: &str,
+) -> anyhow::Result<(Value, u64)> {
+    let type_id = gts::gts::GtsTypeId::try_new(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let entity = registry
+        .get_type_schema(
+            &PlatformSecurityContext::outbound_marker(),
+            &type_id,
+            full_read(),
+        )
+        .await?;
+    let Some(types_registry_sdk::Origin::Managed {
+        resource_version, ..
+    }) = entity.origin
+    else {
+        anyhow::bail!("type {id} is not managed");
+    };
+    let content = entity
+        .content
+        .ok_or_else(|| anyhow::anyhow!("type {id} has no content"))?;
+    Ok((content, resource_version))
+}
+
+/// Publishes `content` as the next revision of the existing entity `id`
+/// (what a fact owner's new release does) and waits for admission. Returns
+/// the new store version.
+///
+/// # Errors
+///
+/// [`PublishError::Refused`] when admission refuses the revision, e.g. as
+/// not backward compatible.
+pub async fn revise(
+    registry: &dyn PlatformTypesRegistryApi,
+    id: &str,
+    content: Value,
+) -> Result<u64, PublishError> {
+    let (_, version) = read_type(registry, id).await?;
+    let ctx = PlatformSecurityContext::outbound_marker();
+    let request = RegisterEntitiesRequest {
+        items: vec![RegisterItem {
+            gts_id: GtsId::try_new(id).map_err(|e| anyhow::anyhow!("{e}"))?,
+            content,
+            expected_resource_version: Some(version),
+            skip_compatibility_check: false,
+        }],
+        dry_run: false,
+        publisher: publisher()?,
+    };
+    let operation = registry
+        .register_entities(&ctx, IdempotencyKey::generate(), request)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let Operation::Registration(done) =
+        wait_for_operation(registry, &ctx, Operation::Registration(operation)).await?
+    else {
+        return Err(anyhow::anyhow!("unexpected operation kind").into());
+    };
+    match done.items.first().map(|item| &item.outcome) {
+        Some(RegistrationOutcome::Succeeded { resource_version }) => Ok(*resource_version),
+        Some(RegistrationOutcome::Failed { error }) => Err(refusal(error)),
+        _ => Err(anyhow::anyhow!("incomplete registration for {id}").into()),
+    }
+}
+
+fn refusal(error: &toolkit_canonical_errors::CanonicalError) -> PublishError {
+    AdmissionFailure::from_canonical(error).map_or_else(
+        || PublishError::Other(anyhow::anyhow!("{error}")),
+        |failure| PublishError::Refused {
+            reason: failure.reason.to_string(),
+            message: failure.message,
+        },
+    )
+}
+
+/// Asks types-registry whether type `id` could be deleted, without deleting
+/// it (`dry_run`). `Ok(())` means it could.
+///
+/// # Errors
+///
+/// [`PublishError::Refused`] with the registry's reason, e.g. a type other
+/// types still reference.
+pub async fn delete_dry_run(
+    registry: &dyn PlatformTypesRegistryApi,
+    id: &str,
+) -> Result<(), PublishError> {
+    let (_, version) = read_type(registry, id).await?;
+    let ctx = PlatformSecurityContext::outbound_marker();
+    let operation = registry
+        .delete_entities(
+            &ctx,
+            IdempotencyKey::generate(),
+            DeleteEntitiesRequest {
+                items: vec![DeleteItem {
+                    key: EntityKey::GtsId(GtsId::try_new(id).map_err(|e| anyhow::anyhow!("{e}"))?),
+                    expected_resource_version: version,
+                }],
+                dry_run: true,
+                publisher: publisher()?,
+            },
+        )
+        .await
+        .map_err(anyhow::Error::from)?;
+    let Operation::Deletion(done) =
+        wait_for_operation(registry, &ctx, Operation::Deletion(operation)).await?
+    else {
+        return Err(anyhow::anyhow!("unexpected operation kind").into());
+    };
+    match done.items.first().map(|item| &item.outcome) {
+        Some(DeletionOutcome::Failed { error }) => Err(refusal(error)),
+        Some(_) => Ok(()),
+        None => Err(anyhow::anyhow!("dry run of {id} did not complete").into()),
+    }
 }
 
 /// The stored document of instance `id`.

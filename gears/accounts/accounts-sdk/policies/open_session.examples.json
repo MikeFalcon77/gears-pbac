@@ -1,0 +1,18 @@
+[
+  {
+    "name": "member_with_a_role",
+    "allow": true,
+    "input": {
+      "subject": {"type": "user", "id": "00000000-0000-0000-0000-000000000002", "properties": {"tenant_id": "00000000-0000-0000-0000-000000000001"}},
+      "action": {"name": "open"},
+      "resource": {"type": "accounts.session", "id": null, "properties": null},
+      "facts": {
+        "user": {"tenant_id": "00000000-0000-0000-0000-000000000001", "roles": ["developer"]},
+        "lockout": {"locked": false}
+      }
+    }
+  },
+  {"name": "locked_out", "allow": false, "patch": {"facts.lockout.locked": true}},
+  {"name": "foreign_tenant", "allow": false, "patch": {"facts.user.tenant_id": "00000000-0000-0000-0000-000000000003"}},
+  {"name": "no_role", "allow": false, "patch": {"facts.user.roles": []}}
+]

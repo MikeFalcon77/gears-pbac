@@ -21,14 +21,21 @@ const BENCH_ITERATIONS: usize = 10_000;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--contracts") {
-        use pbac::Policy;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                (models_sdk::UseModel::CONTRACT): models_sdk::UseModel::contract_document(),
-                (accounts_sdk::OpenSession::CONTRACT): accounts_sdk::OpenSession::contract_document()
-            }))?
-        );
+        // The fact and contract types this binary links, as types-registry
+        // receives them.
+        let catalog = pbac::gts::linked_catalog()?;
+        let mut documents = serde_json::Map::new();
+        for entry in toolkit_gts::inventory::iter::<toolkit_gts::InventoryTypeSchema> {
+            if catalog.facts.contains_key(entry.type_id)
+                || catalog.contracts.contains_key(entry.type_id)
+            {
+                documents.insert(
+                    entry.type_id.to_owned(),
+                    serde_json::from_str(&(entry.schema_fn)())?,
+                );
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&documents)?);
         return Ok(());
     }
     tracing_subscriber::fmt()

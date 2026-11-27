@@ -1,0 +1,13 @@
+[
+  {
+    "name": "admin",
+    "allow": true,
+    "input": {
+      "subject": {"type": "user", "id": "00000000-0000-0000-0000-000000000001", "properties": {"tenant_id": "00000000-0000-0000-0000-000000000009"}},
+      "action": {"name": "administer"},
+      "resource": {"type": "t.tenant", "id": null, "properties": null},
+      "facts": {"profile": {"roles": ["admin"]}}
+    }
+  },
+  {"name": "member", "allow": false, "patch": {"facts.profile.roles": ["member"]}}
+]

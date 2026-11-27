@@ -26,6 +26,7 @@ toolkit-security = { workspace = true }
 types-registry = { workspace = true }
 types-registry-sdk = { workspace = true, features = ["test-util"] }
 gts = { workspace = true }
+toolkit-gts = { workspace = true }
 tempfile = "3.27"
 anyhow = { workspace = true }
 thiserror = { workspace = true }

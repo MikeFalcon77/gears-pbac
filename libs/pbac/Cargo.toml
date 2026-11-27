@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 pbac-macros = { workspace = true }
+pbac-verify = { workspace = true }
 toolkit-policy-evaluation = { workspace = true }
 toolkit-security = { workspace = true }
 toolkit-gts = { workspace = true }

@@ -1,19 +1,27 @@
 //! Per-fact-type cache: the only place a fact is read from or fetched into.
 
-use std::any::{Any, TypeId};
+//!
+//! Keys and values are JSON: the runtime serves facts it has no Rust type
+//! for. A key is its canonical text ([`crate::fact::canonical_key`]); a
+//! value is encoded once, when it enters the cache.
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::Instant;
 
 use crate::consistency::{Requirement, Revision};
 use crate::error::{MissReason, PdpError, WiringError};
 use crate::evidence::FactSource;
-use crate::fact::{Fact, FactProvider, Versioned, fact_name};
+use crate::fact::{
+    Erased, ErasedProvider, Fact, FactProvider, Versioned, canonical_key, fact_name, key_repr,
+};
 
 /// How a cache entry got there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,17 +42,13 @@ pub struct Cached {
 }
 
 impl Cached {
-    fn encode<F: Fact>(
-        fact: &Versioned<F>,
-        validated_at: Instant,
-        origin: Origin,
-    ) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            json: serde_json::to_value(&fact.value)?,
+    fn new(fact: Versioned<Value>, validated_at: Instant, origin: Origin) -> Self {
+        Self {
+            json: fact.value,
             revision: fact.revision,
             validated_at,
             origin,
-        })
+        }
     }
 
     pub fn age(&self, now: Instant) -> Duration {
@@ -97,7 +101,6 @@ enum FetchFailure {
     Provider(String),
     Timeout(Duration),
     NotFound,
-    Encode(String),
     /// The provider answered at or below a revision already known to be
     /// outdated (a lagging replica after an invalidation).
     Outdated {
@@ -113,12 +116,12 @@ const SLOT_LIMIT: usize = 4096;
 const ACTIVE_LIMIT: usize = 256;
 const BATCH_LIMIT: usize = 32;
 
-type Rows<F> = HashMap<<F as Fact>::Key, Versioned<F>>;
+type Rows = HashMap<String, Versioned<Value>>;
 
-struct Batch<F: Fact> {
+struct Batch {
     requirement: Requirement,
-    keys: Mutex<Vec<F::Key>>,
-    result: OnceCell<Result<Rows<F>, FetchFailure>>,
+    keys: Mutex<Vec<String>>,
+    result: OnceCell<Result<Rows, FetchFailure>>,
 }
 
 type InFlight<K> = Mutex<HashMap<K, Arc<OnceCell<FetchResult>>>>;
@@ -200,24 +203,40 @@ impl fmt::Display for FactStats {
     }
 }
 
-pub struct FactCache<F: Fact> {
+pub struct FactCache {
     name: String,
-    provider: Arc<dyn FactProvider<F>>,
+    /// Live-only: values are never cached, only revision floors.
+    live: bool,
+    /// The owner's own floor ([`Fact::DEFAULT`]): a registry definition can
+    /// tighten it for a check, never loosen it.
+    default: crate::Consistency,
+    /// The owner's value schema ([`Fact::value_schema`]).
+    schema: Value,
+    provider: Arc<dyn ErasedProvider>,
     timeout: Duration,
-    slots: RwLock<HashMap<F::Key, Slot>>,
-    inflight: InFlight<F::Key>,
+    slots: RwLock<HashMap<String, Slot>>,
+    inflight: InFlight<String>,
     active: Semaphore,
-    pending: Mutex<Weak<Batch<F>>>,
+    pending: Mutex<Weak<Batch>>,
     evicted_min: AtomicU64,
     /// Number of invalidations so far; orders fetches against them.
     invalidations: AtomicU64,
     counters: Counters,
 }
 
-impl<F: Fact> FactCache<F> {
-    pub fn new(provider: Arc<dyn FactProvider<F>>, timeout: Duration) -> Self {
+impl FactCache {
+    pub fn new(
+        name: String,
+        default: crate::Consistency,
+        schema: Value,
+        provider: Arc<dyn ErasedProvider>,
+        timeout: Duration,
+    ) -> Self {
         Self {
-            name: fact_name::<F>(),
+            name,
+            live: default.is_live(),
+            default,
+            schema,
             provider,
             timeout,
             slots: RwLock::new(HashMap::new()),
@@ -230,6 +249,14 @@ impl<F: Fact> FactCache<F> {
         }
     }
 
+    pub const fn default_consistency(&self) -> crate::Consistency {
+        self.default
+    }
+
+    pub const fn value_schema(&self) -> &Value {
+        &self.schema
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -238,7 +265,7 @@ impl<F: Fact> FactCache<F> {
     /// Never does I/O.
     pub fn lookup(
         &self,
-        key: &F::Key,
+        key: &str,
         requirement: &Requirement,
         now: Instant,
     ) -> Result<Arc<Cached>, MissReason> {
@@ -253,7 +280,7 @@ impl<F: Fact> FactCache<F> {
 
     fn peek(
         &self,
-        key: &F::Key,
+        key: &str,
         requirement: &Requirement,
         now: Instant,
     ) -> Result<Arc<Cached>, MissReason> {
@@ -276,7 +303,7 @@ impl<F: Fact> FactCache<F> {
     /// required revision is an error, never a value.
     pub async fn resolve(
         &self,
-        key: &F::Key,
+        key: &str,
         requirement: &Requirement,
     ) -> Result<(Arc<Cached>, FactSource), PdpError> {
         if let Ok(cached) = self.lookup(key, requirement, Instant::now()) {
@@ -285,7 +312,7 @@ impl<F: Fact> FactCache<F> {
         }
         if requirement.is_strong() {
             let (cached, _) = self
-                .fetch(key.clone(), *requirement)
+                .fetch(key.to_owned(), *requirement)
                 .await
                 .map_err(|f| self.failure(key, f))?;
             return self.checked(key, requirement, cached, FactSource::Fetch);
@@ -308,7 +335,7 @@ impl<F: Fact> FactCache<F> {
             return self.checked(key, requirement, cached, FactSource::Join);
         }
         let (cached, _) = self
-            .fetch(key.clone(), *requirement)
+            .fetch(key.to_owned(), *requirement)
             .await
             .map_err(|f| self.failure(key, f))?;
         self.checked(key, requirement, cached, FactSource::Fetch)
@@ -318,7 +345,7 @@ impl<F: Fact> FactCache<F> {
     /// revision the caller demands (a lagging replica, say).
     fn checked(
         &self,
-        key: &F::Key,
+        key: &str,
         requirement: &Requirement,
         cached: Arc<Cached>,
         read: FactSource,
@@ -328,7 +355,7 @@ impl<F: Fact> FactCache<F> {
         {
             return Err(PdpError::BelowRevision {
                 fact: self.name.clone(),
-                key: format!("{key:?}"),
+                key: key_repr(key),
                 have: cached.revision,
                 need,
             });
@@ -341,7 +368,7 @@ impl<F: Fact> FactCache<F> {
     /// Single-flight: the first caller fetches, the rest wait for its result.
     async fn fetch_shared(
         &self,
-        key: &F::Key,
+        key: &str,
         requirement: &Requirement,
     ) -> Result<(Arc<Cached>, bool, bool), FetchFailure> {
         let cell = {
@@ -352,7 +379,7 @@ impl<F: Fact> FactCache<F> {
                 Some(cell) if !cell.initialized() => Arc::clone(cell),
                 _ => {
                     let cell = Arc::new(OnceCell::new());
-                    inflight.insert(key.clone(), Arc::clone(&cell));
+                    inflight.insert(key.to_owned(), Arc::clone(&cell));
                     cell
                 }
             }
@@ -360,7 +387,7 @@ impl<F: Fact> FactCache<F> {
 
         let flight = Flight {
             map: &self.inflight,
-            key: key.clone(),
+            key: key.to_owned(),
             cell,
         };
         let led = AtomicBool::new(false);
@@ -368,7 +395,7 @@ impl<F: Fact> FactCache<F> {
             .cell
             .get_or_init(|| {
                 led.store(true, Ordering::Relaxed);
-                self.fetch(key.clone(), *requirement)
+                self.fetch(key.to_owned(), *requirement)
             })
             .await
             .clone();
@@ -376,7 +403,7 @@ impl<F: Fact> FactCache<F> {
         result.map(|(cached, own)| (cached, own, led.into_inner()))
     }
 
-    async fn fetch(&self, key: F::Key, requirement: Requirement) -> FetchResult {
+    async fn fetch(&self, key: String, requirement: Requirement) -> FetchResult {
         let _permit = self.active.try_acquire().map_err(|_| {
             bump(&self.counters.overloads);
             FetchFailure::Overloaded
@@ -402,9 +429,7 @@ impl<F: Fact> FactCache<F> {
             self.batched(&key, requirement).await?
         }
         .ok_or(FetchFailure::NotFound)?;
-        let cached = Cached::encode(&fact, started, Origin::Fetched)
-            .map_err(|e| FetchFailure::Encode(e.to_string()))?;
-        let cached = Arc::new(cached);
+        let cached = Arc::new(Cached::new(fact, started, Origin::Fetched));
         match self.store(key, Arc::clone(&cached), Some(epoch)) {
             Stored::Yes | Stored::Concurrent => Ok((cached, true)),
             Stored::Superseded(newer) => Ok((newer, false)),
@@ -417,9 +442,9 @@ impl<F: Fact> FactCache<F> {
 
     async fn read_rows(
         &self,
-        keys: &[F::Key],
+        keys: &[String],
         requirement: &Requirement,
-    ) -> Result<HashMap<F::Key, Versioned<F>>, FetchFailure> {
+    ) -> Result<Rows, FetchFailure> {
         bump(&self.counters.provider_calls);
         self.counters
             .provider_keys
@@ -433,9 +458,9 @@ impl<F: Fact> FactCache<F> {
 
     async fn batched(
         &self,
-        key: &F::Key,
+        key: &str,
         requirement: Requirement,
-    ) -> Result<Option<Versioned<F>>, FetchFailure> {
+    ) -> Result<Option<Versioned<Value>>, FetchFailure> {
         let batch = {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             let batch = pending
@@ -457,7 +482,7 @@ impl<F: Fact> FactCache<F> {
                 .keys
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(key.clone());
+                .push(key.to_owned());
             batch
         };
         let rows = batch
@@ -483,7 +508,7 @@ impl<F: Fact> FactCache<F> {
             .map_err(Clone::clone)
     }
 
-    fn make_room(&self, slots: &mut HashMap<F::Key, Slot>, key: &F::Key) {
+    fn make_room(&self, slots: &mut HashMap<String, Slot>, key: &str) {
         if slots.len() >= SLOT_LIMIT
             && !slots.contains_key(key)
             && let Some(victim) = slots.keys().next().cloned()
@@ -501,9 +526,9 @@ impl<F: Fact> FactCache<F> {
     /// Tries to cache `cached`. `epoch` is the invalidation count when the
     /// read started (`None` for a push, which is never concurrent with an
     /// invalidation of its own key in a way that matters: the floor decides).
-    fn store(&self, key: F::Key, cached: Arc<Cached>, epoch: Option<u64>) -> Stored {
+    fn store(&self, key: String, cached: Arc<Cached>, epoch: Option<u64>) -> Stored {
         let mut slots = self.slots.write().unwrap_or_else(PoisonError::into_inner);
-        if !F::DEFAULT.is_live() {
+        if !self.live {
             self.make_room(&mut slots, &key);
         }
         let min = Revision::new(self.evicted_min.load(Ordering::Relaxed));
@@ -530,27 +555,24 @@ impl<F: Fact> FactCache<F> {
             }
             _ => {}
         }
-        if !F::DEFAULT.is_live() {
+        if !self.live {
             slots.insert(key, Slot::Value(cached));
         }
         Stored::Yes
     }
 
-    fn push(
-        &self,
-        key: F::Key,
-        fact: &Versioned<F>,
-        confirmed: Instant,
-    ) -> Result<bool, serde_json::Error> {
+    /// Caches a pushed snapshot; `true` when it was stored.
+    fn push(&self, key: String, fact: Versioned<Value>, confirmed: Instant) -> bool {
         bump(&self.counters.pushes);
-        if F::DEFAULT.is_live() {
-            return Ok(false);
+        if self.live {
+            return false;
         }
-        let cached = Arc::new(Cached::encode(fact, confirmed, Origin::Pushed)?);
-        Ok(matches!(self.store(key, cached, None), Stored::Yes))
+        let cached = Arc::new(Cached::new(fact, confirmed, Origin::Pushed));
+        matches!(self.store(key, cached, None), Stored::Yes)
     }
 
-    fn invalidate(&self, key: F::Key, minimum: Option<Revision>) {
+    fn invalidate(&self, key: &str, minimum: Option<Revision>) {
+        let key = key.to_owned();
         let mut slots = self.slots.write().unwrap_or_else(PoisonError::into_inner);
         self.make_room(&mut slots, &key);
         let floor = match (slots.get(&key), minimum) {
@@ -573,6 +595,27 @@ impl<F: Fact> FactCache<F> {
         slots.insert(key, Slot::Tombstone { epoch, floor });
     }
 
+    /// Drops every cached value; each leaves a tombstone one revision above
+    /// it, so a read already in flight cannot store it back and other keys
+    /// stay readable.
+    fn forget_values(&self) {
+        let mut slots = self.slots.write().unwrap_or_else(PoisonError::into_inner);
+        let epoch = self.invalidations.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inflight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Weak::new();
+        for slot in slots.values_mut() {
+            if let Slot::Value(value) = slot {
+                *slot = Slot::Tombstone {
+                    epoch,
+                    floor: value.revision.next(),
+                };
+            }
+        }
+    }
+
     fn stats(&self) -> FactStats {
         let c = &self.counters;
         let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -589,21 +632,19 @@ impl<F: Fact> FactCache<F> {
         }
     }
 
-    fn failure(&self, key: &F::Key, failure: FetchFailure) -> PdpError {
+    fn failure(&self, key: &str, failure: FetchFailure) -> PdpError {
         let fact = self.name.clone();
         match failure {
             FetchFailure::Overloaded => PdpError::Overloaded { fact },
-            FetchFailure::Provider(message) | FetchFailure::Encode(message) => {
-                PdpError::Provider { fact, message }
-            }
+            FetchFailure::Provider(message) => PdpError::Provider { fact, message },
             FetchFailure::Timeout(timeout) => PdpError::ProviderTimeout { fact, timeout },
             FetchFailure::NotFound => PdpError::FactNotFound {
                 fact,
-                key: format!("{key:?}"),
+                key: key_repr(key),
             },
             FetchFailure::Outdated { have, floor } => PdpError::BelowRevision {
                 fact,
-                key: format!("{key:?}"),
+                key: key_repr(key),
                 have,
                 need: floor,
             },
@@ -617,14 +658,13 @@ impl<F: Fact> FactCache<F> {
 /// Pushed values are revision-checked: an event that arrives after a newer
 /// value is ignored, so out-of-order delivery cannot roll a fact back.
 pub struct FactSink<F: Fact> {
-    cache: Arc<FactCache<F>>,
+    cache: Arc<FactCache>,
+    fact: PhantomData<fn() -> F>,
 }
 
 impl<F: Fact> Clone for FactSink<F> {
     fn clone(&self) -> Self {
-        Self {
-            cache: Arc::clone(&self.cache),
-        }
+        Self::new(Arc::clone(&self.cache))
     }
 }
 
@@ -636,15 +676,27 @@ impl<F: Fact> fmt::Debug for FactSink<F> {
     }
 }
 
+fn encode_key<K: serde::Serialize>(key: &K) -> Result<String, serde_json::Error> {
+    Ok(canonical_key(&serde_json::to_value(key)?))
+}
+
 impl<F: Fact> FactSink<F> {
+    pub(crate) const fn new(cache: Arc<FactCache>) -> Self {
+        Self {
+            cache,
+            fact: PhantomData,
+        }
+    }
+
     /// Reads an owned fact through its provider with Strong consistency.
     ///
     /// # Errors
     /// Returns a resolution or decoding error when a live read is unavailable.
     pub async fn read_live(&self, key: &F::Key) -> Result<F, PdpError> {
+        let key = encode_key(key).map_err(|e| PdpError::Input(e.to_string()))?;
         let (value, _) = self
             .cache
-            .resolve(key, &Requirement::of(crate::Consistency::Strong))
+            .resolve(&key, &Requirement::of(crate::Consistency::Strong))
             .await?;
         serde_json::from_value(value.json.clone()).map_err(|e| PdpError::Input(e.to_string()))
     }
@@ -656,28 +708,33 @@ impl<F: Fact> FactSink<F> {
     ///
     /// # Errors
     ///
-    /// The value cannot be encoded as JSON.
+    /// The key or value cannot be encoded as JSON.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "owned keys, as callers hand them over"
+    )]
     pub fn publish(
         &self,
         key: F::Key,
         fact: &Versioned<F>,
         confirmed: Instant,
     ) -> Result<bool, serde_json::Error> {
-        self.cache.push(key, fact, confirmed)
+        let value = Versioned::new(serde_json::to_value(&fact.value)?, fact.revision);
+        Ok(self.cache.push(encode_key(&key)?, value, confirmed))
     }
 
     /// Publishes every item; returns how many were applied.
     ///
     /// # Errors
     ///
-    /// The first value that cannot be encoded as JSON.
+    /// The first key or value that cannot be encoded as JSON.
     pub fn publish_all<I>(&self, confirmed: Instant, items: I) -> Result<usize, serde_json::Error>
     where
         I: IntoIterator<Item = (F::Key, Versioned<F>)>,
     {
         let mut applied = 0;
         for (key, fact) in items {
-            if self.cache.push(key, &fact, confirmed)? {
+            if self.publish(key, &fact, confirmed)? {
                 applied += 1;
             }
         }
@@ -689,41 +746,40 @@ impl<F: Fact> FactSink<F> {
     /// write its result back, and an answer at or below the invalidated
     /// revision is refused (the check fails with `BelowRevision`). For a
     /// change without a new revision, [`publish`](Self::publish) the value.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "owned keys, as callers hand them over"
+    )]
     pub fn invalidate(&self, key: F::Key) {
-        self.cache.invalidate(key, None);
+        self.invalidate_key(&key, None);
     }
 
     /// Marks snapshots below the event revision as obsolete.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "owned keys, as callers hand them over"
+    )]
     pub fn invalidate_at(&self, key: F::Key, minimum: Revision) {
-        self.cache.invalidate(key, Some(minimum));
+        self.invalidate_key(&key, Some(minimum));
+    }
+
+    fn invalidate_key(&self, key: &F::Key, minimum: Option<Revision>) {
+        match encode_key(key) {
+            Ok(key) => self.cache.invalidate(&key, minimum),
+            Err(error) => {
+                // Cannot name the key: drop every cached value instead, so
+                // nothing stale survives.
+                tracing::error!(fact = self.cache.name(), %error, "unencodable key; dropping the whole fact cache");
+                self.cache.forget_values();
+            }
+        }
     }
 }
 
-/// What the registry keeps per fact type: a typed handle for resolution and
-/// an untyped one for stats.
-struct Registered {
-    typed: Arc<dyn Any + Send + Sync>,
-    stats: Arc<dyn StatsSource>,
-}
-
-trait StatsSource: Send + Sync {
-    fn name(&self) -> &str;
-    fn stats(&self) -> FactStats;
-}
-
-impl<F: Fact> StatsSource for FactCache<F> {
-    fn name(&self) -> &str {
-        FactCache::name(self)
-    }
-
-    fn stats(&self) -> FactStats {
-        FactCache::stats(self)
-    }
-}
-
+/// One cache per fact type, by GTS type id.
 #[derive(Default)]
 pub struct FactRegistry {
-    caches: RwLock<HashMap<TypeId, Registered>>,
+    caches: RwLock<HashMap<&'static str, Arc<FactCache>>>,
 }
 
 impl FactRegistry {
@@ -733,33 +789,43 @@ impl FactRegistry {
         timeout: Duration,
     ) -> Result<FactSink<F>, WiringError> {
         let mut caches = self.caches.write().unwrap_or_else(PoisonError::into_inner);
-        let id = TypeId::of::<F>();
-        if caches.contains_key(&id) {
+        if caches.contains_key(F::TYPE_ID) {
             return Err(WiringError::DuplicateProvider(fact_name::<F>()));
         }
-        let cache = Arc::new(FactCache::new(provider, timeout));
-        caches.insert(
-            id,
-            Registered {
-                typed: Arc::clone(&cache) as Arc<dyn Any + Send + Sync>,
-                stats: Arc::clone(&cache) as Arc<dyn StatsSource>,
-            },
-        );
-        Ok(FactSink { cache })
+        let cache = Arc::new(FactCache::new(
+            fact_name::<F>(),
+            F::DEFAULT,
+            F::value_schema(),
+            Arc::new(Erased(provider)),
+            timeout,
+        ));
+        caches.insert(F::TYPE_ID, Arc::clone(&cache));
+        Ok(FactSink::new(cache))
     }
 
-    pub fn get<F: Fact>(&self) -> Option<Arc<FactCache<F>>> {
-        let caches = self.caches.read().unwrap_or_else(PoisonError::into_inner);
-        let typed = Arc::clone(&caches.get(&TypeId::of::<F>())?.typed);
-        drop(caches);
-        typed.downcast::<FactCache<F>>().ok()
-    }
-
-    pub fn contains(&self, id: TypeId) -> bool {
+    pub fn get(&self, type_id: &str) -> Option<Arc<FactCache>> {
         self.caches
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&id)
+            .get(type_id)
+            .cloned()
+    }
+
+    pub fn contains(&self, type_id: &str) -> bool {
+        self.caches
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(type_id)
+    }
+
+    /// Every fact served in this process: GTS id, default, value schema.
+    pub fn provided(&self) -> Vec<(&'static str, Arc<FactCache>)> {
+        self.caches
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, cache)| (*id, Arc::clone(cache)))
+            .collect()
     }
 
     pub fn stats(&self) -> BTreeMap<String, FactStats> {
@@ -767,7 +833,7 @@ impl FactRegistry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .map(|r| (r.stats.name().to_owned(), r.stats.stats()))
+            .map(|c| (c.name().to_owned(), c.stats()))
             .collect()
     }
 }
@@ -781,7 +847,7 @@ mod tests {
     use async_trait::async_trait;
     use serde::{Deserialize, Serialize};
 
-    use super::FactRegistry;
+    use super::{Cached, FactCache, FactRegistry};
     use crate::consistency::{Consistency, Requirement, Revision};
     use crate::error::MissReason;
     use crate::evidence::FactSource;
@@ -792,6 +858,7 @@ mod tests {
 
     impl Fact for Color {
         type Key = u32;
+        const TYPE_ID: &'static str = "gts.cf.pbac._.fact.v1~cf.test._.color.v1~";
         const SOURCE: &'static str = "test";
         const NAME: &'static str = "color";
         const DEFAULT: Consistency = Consistency::BoundedStaleness(Duration::from_secs(10));
@@ -819,6 +886,28 @@ mod tests {
         }
     }
 
+    fn k(key: u32) -> String {
+        key.to_string()
+    }
+
+    async fn resolve(
+        cache: &FactCache,
+        key: u32,
+        requirement: &Requirement,
+    ) -> Result<(Arc<Cached>, FactSource), crate::PdpError> {
+        cache.resolve(&k(key), requirement).await
+    }
+
+    fn push(
+        cache: &FactCache,
+        key: u32,
+        value: &Versioned<Color>,
+        at: tokio::time::Instant,
+    ) -> Result<bool, serde_json::Error> {
+        let value = Versioned::new(serde_json::to_value(&value.value)?, value.revision);
+        Ok(cache.push(k(key), value, at))
+    }
+
     fn registry(rev: u64) -> (FactRegistry, Arc<SlowSource>) {
         let source = Arc::new(SlowSource {
             revision: AtomicU64::new(rev),
@@ -835,9 +924,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn concurrent_misses_share_one_provider_call() {
         let (reg, _) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
+        let cache = reg.get(Color::TYPE_ID).unwrap();
         let results =
-            futures::future::join_all((0..100).map(|_| cache.resolve(&7, &BOUNDED))).await;
+            futures::future::join_all((0..100).map(|_| resolve(&cache, 7, &BOUNDED))).await;
         let sources: Vec<_> = results.into_iter().map(|r| r.unwrap().1).collect();
         assert_eq!(
             sources.iter().filter(|s| **s == FactSource::Fetch).count(),
@@ -853,21 +942,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn bounded_staleness_expires_and_refetches() {
         let (reg, _) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
-        cache.resolve(&1, &BOUNDED).await.unwrap();
+        let cache = reg.get(Color::TYPE_ID).unwrap();
+        resolve(&cache, 1, &BOUNDED).await.unwrap();
         assert!(
             cache
-                .lookup(&1, &BOUNDED, tokio::time::Instant::now())
+                .lookup(&k(1), &BOUNDED, tokio::time::Instant::now())
                 .is_ok()
         );
 
         tokio::time::advance(Duration::from_secs(11)).await;
         let miss = cache
-            .lookup(&1, &BOUNDED, tokio::time::Instant::now())
+            .lookup(&k(1), &BOUNDED, tokio::time::Instant::now())
             .unwrap_err();
         assert!(matches!(miss, MissReason::TooOld { .. }));
 
-        let (_, source) = cache.resolve(&1, &BOUNDED).await.unwrap();
+        let (_, source) = resolve(&cache, 1, &BOUNDED).await.unwrap();
         assert_eq!(source, FactSource::Fetch);
         assert_eq!(cache.stats().provider_calls, 2);
     }
@@ -886,10 +975,8 @@ mod tests {
             "second provider for one fact must be refused"
         );
 
-        let cache = reg.get::<Color>().unwrap();
-        let sink = super::FactSink {
-            cache: cache.clone(),
-        };
+        let cache = reg.get(Color::TYPE_ID).unwrap();
+        let sink = super::FactSink::<Color>::new(cache.clone());
         assert!(
             sink.publish(
                 1,
@@ -908,7 +995,7 @@ mod tests {
                 .unwrap()
         );
         let cached = cache
-            .lookup(&1, &BOUNDED, tokio::time::Instant::now())
+            .lookup(&k(1), &BOUNDED, tokio::time::Instant::now())
             .unwrap();
         assert_eq!(cached.json, serde_json::json!("blue"));
         assert_eq!(cache.stats().stale_writes_dropped, 1);
@@ -917,14 +1004,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn fetch_racing_an_invalidation_is_not_cached() {
         let (reg, source) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
-        let sink = super::FactSink {
-            cache: cache.clone(),
-        };
+        let cache = reg.get(Color::TYPE_ID).unwrap();
+        let sink = super::FactSink::<Color>::new(cache.clone());
 
         // Fetch starts at t=0 and returns r1 at t=10ms; the source changes
         // and invalidates at t=5ms.
-        let fetch = cache.resolve(&1, &BOUNDED);
+        let fetch = resolve(&cache, 1, &BOUNDED);
         let change = async {
             tokio::time::sleep(Duration::from_millis(5)).await;
             source.revision.store(2, Ordering::SeqCst);
@@ -934,7 +1019,7 @@ mod tests {
         assert_eq!(cached.revision, Revision::new(1));
         assert_eq!(
             cache
-                .lookup(&1, &BOUNDED, tokio::time::Instant::now())
+                .lookup(&k(1), &BOUNDED, tokio::time::Instant::now())
                 .unwrap_err(),
             MissReason::Missing
         );
@@ -943,14 +1028,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn joined_result_below_callers_revision_is_refetched() {
         let (reg, source) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
+        let cache = reg.get(Color::TYPE_ID).unwrap();
         let need_r2 = BOUNDED.tighten(Consistency::AtLeastRevision(Revision::new(2)));
 
-        let leader = cache.resolve(&1, &BOUNDED);
+        let leader = resolve(&cache, 1, &BOUNDED);
         let follower = async {
             tokio::time::sleep(Duration::from_millis(1)).await;
             source.revision.store(2, Ordering::SeqCst);
-            cache.resolve(&1, &need_r2).await
+            resolve(&cache, 1, &need_r2).await
         };
         let (lead, follow) = futures::future::join(leader, follower).await;
         assert_eq!(lead.unwrap().0.revision, Revision::new(1));
@@ -962,9 +1047,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn provider_answer_below_the_required_revision_is_refused() {
         let (reg, _) = registry(3);
-        let cache = reg.get::<Color>().unwrap();
+        let cache = reg.get(Color::TYPE_ID).unwrap();
         let need_r5 = BOUNDED.tighten(Consistency::AtLeastRevision(Revision::new(5)));
-        let err = cache.resolve(&1, &need_r5).await.unwrap_err();
+        let err = resolve(&cache, 1, &need_r5).await.unwrap_err();
         assert!(matches!(
             err,
             crate::PdpError::BelowRevision { have, need, .. }
@@ -975,8 +1060,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn invalidation_keeps_the_revision_floor() {
         let (reg, _) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
-        let sink = super::FactSink { cache };
+        let cache = reg.get(Color::TYPE_ID).unwrap();
+        let sink = super::FactSink::<Color>::new(cache);
         let at = |r| Versioned::new(Color("c".to_owned()), Revision::new(r));
         assert!(
             sink.publish(1, &at(5), tokio::time::Instant::now())
@@ -998,15 +1083,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_leader_hands_the_fetch_over() {
         let (reg, source) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
+        let cache = reg.get(Color::TYPE_ID).unwrap();
         let leader = {
             let cache = cache.clone();
-            tokio::spawn(async move { cache.resolve(&1, &BOUNDED).await.map(|_| ()) })
+            tokio::spawn(async move { resolve(&cache, 1, &BOUNDED).await.map(|_| ()) })
         };
         tokio::time::sleep(Duration::from_millis(2)).await;
         leader.abort();
         source.revision.store(2, Ordering::SeqCst);
-        let (cached, src) = cache.resolve(&1, &BOUNDED).await.unwrap();
+        let (cached, src) = resolve(&cache, 1, &BOUNDED).await.unwrap();
         assert_eq!(src, FactSource::Fetch, "the follower ran its own read");
         assert_eq!(cached.revision, Revision::new(2));
     }
@@ -1014,14 +1099,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_lagging_answer_after_an_invalidation_fails_closed() {
         let (reg, source) = registry(5);
-        let cache = reg.get::<Color>().unwrap();
-        cache.resolve(&1, &BOUNDED).await.unwrap();
-        let sink = super::FactSink {
-            cache: cache.clone(),
-        };
+        let cache = reg.get(Color::TYPE_ID).unwrap();
+        resolve(&cache, 1, &BOUNDED).await.unwrap();
+        let sink = super::FactSink::<Color>::new(cache.clone());
         sink.invalidate(1);
         // The source is still at r5 (a lagging replica): refuse, don't serve.
-        let err = cache.resolve(&1, &BOUNDED).await.unwrap_err();
+        let err = resolve(&cache, 1, &BOUNDED).await.unwrap_err();
         assert!(matches!(
             err,
             crate::PdpError::BelowRevision { have, need, .. }
@@ -1029,7 +1112,7 @@ mod tests {
         ));
         source.revision.store(6, Ordering::SeqCst);
         assert_eq!(
-            cache.resolve(&1, &BOUNDED).await.unwrap().0.revision,
+            resolve(&cache, 1, &BOUNDED).await.unwrap().0.revision,
             Revision::new(6)
         );
     }
@@ -1037,13 +1120,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reader_after_event_gets_new_generation() {
         let (reg, source) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
-        let old = cache.resolve(&1, &BOUNDED);
+        let cache = reg.get(Color::TYPE_ID).unwrap();
+        let old = resolve(&cache, 1, &BOUNDED);
         let next = async {
             tokio::time::sleep(Duration::from_millis(5)).await;
             source.revision.store(2, Ordering::SeqCst);
-            cache.invalidate(1, Some(Revision::new(2)));
-            cache.resolve(&1, &BOUNDED).await.unwrap()
+            cache.invalidate(&k(1), Some(Revision::new(2)));
+            resolve(&cache, 1, &BOUNDED).await.unwrap()
         };
         let (old, next) = tokio::join!(old, next);
         assert_eq!(old.unwrap().0.revision, Revision::new(1));
@@ -1054,15 +1137,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn replayed_snapshot_does_not_extend_ttl() {
         let (reg, _) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
+        let cache = reg.get(Color::TYPE_ID).unwrap();
         let observed = tokio::time::Instant::now();
         let value = Versioned::new(Color("red".into()), Revision::new(1));
         tokio::time::advance(Duration::from_secs(8)).await;
-        assert!(cache.push(1, &value, observed).unwrap());
-        assert!(!cache.push(1, &value, tokio::time::Instant::now()).unwrap());
+        assert!(push(&cache, 1, &value, observed).unwrap());
+        assert!(!push(&cache, 1, &value, tokio::time::Instant::now()).unwrap());
         tokio::time::advance(Duration::from_secs(3)).await;
         assert!(matches!(
-            cache.lookup(&1, &BOUNDED, tokio::time::Instant::now()),
+            cache.lookup(&k(1), &BOUNDED, tokio::time::Instant::now()),
             Err(MissReason::TooOld { .. })
         ));
     }
@@ -1070,13 +1153,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn evicted_floors_reject_lagging_reads() {
         let (reg, _) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
+        let cache = reg.get(Color::TYPE_ID).unwrap();
         for key in 0..=u32::try_from(super::SLOT_LIMIT).unwrap() {
-            cache.invalidate(key, Some(Revision::new(2)));
+            cache.invalidate(&k(key), Some(Revision::new(2)));
         }
         assert_eq!(cache.stats().evictions, 1);
         assert!(matches!(
-            cache.resolve(&99999, &BOUNDED).await,
+            resolve(&cache, 99999, &BOUNDED).await,
             Err(crate::PdpError::BelowRevision { .. })
         ));
     }
@@ -1084,10 +1167,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cold_reads_batch_and_reject_overload() {
         let (reg, _) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
+        let cache = reg.get(Color::TYPE_ID).unwrap();
         let keys: Vec<_> = (0..=u32::try_from(super::ACTIVE_LIMIT).unwrap()).collect();
         let results =
-            futures::future::join_all(keys.iter().map(|key| cache.resolve(key, &BOUNDED))).await;
+            futures::future::join_all(keys.iter().map(|key| resolve(&cache, *key, &BOUNDED))).await;
         assert_eq!(
             results.iter().filter(|r| r.is_ok()).count(),
             super::ACTIVE_LIMIT
@@ -1101,7 +1184,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn invalidation_during_a_multi_key_batch_splits_generations() {
         let (reg, source) = registry(1);
-        let cache = reg.get::<Color>().unwrap();
+        let cache = reg.get(Color::TYPE_ID).unwrap();
         let now = tokio::time::Instant::now;
 
         // Keys 1..=3 share one batch that reads r1 at t=0 and returns at
@@ -1109,18 +1192,18 @@ mod tests {
         // reads started after that must not ride the sealed batch.
         let old = futures::future::join_all([1, 2, 3].map(|key| {
             let cache = &cache;
-            async move { (key, cache.resolve(&key, &BOUNDED).await) }
+            async move { (key, resolve(cache, key, &BOUNDED).await) }
         }));
         let after = async {
             tokio::time::sleep(Duration::from_millis(5)).await;
             assert_eq!(cache.stats().provider_calls, 1, "one sealed batch");
             assert_eq!(cache.stats().provider_keys, 3);
             source.revision.store(2, Ordering::SeqCst);
-            cache.invalidate(1, Some(Revision::new(2)));
+            cache.invalidate(&k(1), Some(Revision::new(2)));
             tokio::join!(
-                cache.resolve(&1, &BOUNDED),
-                cache.resolve(&4, &BOUNDED),
-                cache.resolve(&2, &BOUNDED),
+                resolve(&cache, 1, &BOUNDED),
+                resolve(&cache, 4, &BOUNDED),
+                resolve(&cache, 2, &BOUNDED),
             )
         };
         let (old, (new1, new4, joined2)) = futures::future::join(old, after).await;
@@ -1150,18 +1233,18 @@ mod tests {
 
         // The pre-event r1 for key 1 was not written back; r2 was.
         assert_eq!(
-            cache.lookup(&1, &BOUNDED, now()).unwrap().revision,
+            cache.lookup(&k(1), &BOUNDED, now()).unwrap().revision,
             Revision::new(2)
         );
         for key in [2, 3] {
             assert_eq!(
-                cache.lookup(&key, &BOUNDED, now()).unwrap().revision,
+                cache.lookup(&k(key), &BOUNDED, now()).unwrap().revision,
                 Revision::new(1),
                 "key {key}"
             );
         }
         assert_eq!(
-            cache.lookup(&4, &BOUNDED, now()).unwrap().revision,
+            cache.lookup(&k(4), &BOUNDED, now()).unwrap().revision,
             Revision::new(2)
         );
     }
@@ -1171,6 +1254,7 @@ mod tests {
 
     impl Fact for Live {
         type Key = u32;
+        const TYPE_ID: &'static str = "gts.cf.pbac._.fact.v1~cf.test._.live.v1~";
         const SOURCE: &'static str = "test";
         const NAME: &'static str = "live";
         const DEFAULT: Consistency = Consistency::Strong;
@@ -1206,7 +1290,7 @@ mod tests {
         let sink = reg
             .register::<Live>(source.clone(), Duration::from_secs(1))
             .unwrap();
-        let cache = reg.get::<Live>().unwrap();
+        let cache = reg.get(Live::TYPE_ID).unwrap();
         let strong = Requirement::of(Consistency::Strong);
         let no_values = || {
             cache
@@ -1217,7 +1301,7 @@ mod tests {
                 .all(|slot| matches!(slot, super::Slot::Tombstone { .. }))
         };
 
-        let (cached, src) = cache.resolve(&1, &strong).await.unwrap();
+        let (cached, src) = resolve(&cache, 1, &strong).await.unwrap();
         assert_eq!(cached.revision, Revision::new(2));
         assert_eq!(src, FactSource::Fetch);
         assert!(cache.slots.read().unwrap().is_empty(), "fetch not cached");
@@ -1233,7 +1317,7 @@ mod tests {
         assert!(cache.slots.read().unwrap().is_empty(), "push not cached");
         assert_eq!(
             cache
-                .lookup(&1, &strong, tokio::time::Instant::now())
+                .lookup(&k(1), &strong, tokio::time::Instant::now())
                 .unwrap_err(),
             MissReason::RequiresLive
         );
@@ -1241,7 +1325,7 @@ mod tests {
         // An invalidation floor still applies to live reads.
         sink.invalidate_at(1, Revision::new(3));
         assert!(no_values());
-        let err = cache.resolve(&1, &strong).await.unwrap_err();
+        let err = resolve(&cache, 1, &strong).await.unwrap_err();
         assert!(matches!(
             err,
             crate::PdpError::BelowRevision { have, need, .. }
@@ -1249,12 +1333,12 @@ mod tests {
         ));
         source.revision.store(3, Ordering::SeqCst);
         assert_eq!(
-            cache.resolve(&1, &strong).await.unwrap().0.revision,
+            resolve(&cache, 1, &strong).await.unwrap().0.revision,
             Revision::new(3)
         );
         // So does the caller's own minimum.
         let need_r5 = strong.tighten(Consistency::AtLeastRevision(Revision::new(5)));
-        let err = cache.resolve(&1, &need_r5).await.unwrap_err();
+        let err = resolve(&cache, 1, &need_r5).await.unwrap_err();
         assert!(matches!(
             err,
             crate::PdpError::BelowRevision { have, need, .. }
@@ -1265,7 +1349,7 @@ mod tests {
         // Live reads never share, so capacity is reached on one key.
         let calls = cache.stats().provider_calls;
         let results = futures::future::join_all(
-            (0..=super::ACTIVE_LIMIT).map(|_| cache.resolve(&1, &strong)),
+            (0..=super::ACTIVE_LIMIT).map(|_| resolve(&cache, 1, &strong)),
         )
         .await;
         assert_eq!(
@@ -1289,5 +1373,24 @@ mod tests {
         );
         assert!(no_values());
         assert!(cache.inflight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forgetting_values_keeps_other_keys_readable() {
+        let (reg, _) = registry(1);
+        let cache = reg.get(Color::TYPE_ID).unwrap();
+        let value = Versioned::new(Color("red".into()), Revision::new(5));
+        assert!(push(&cache, 1, &value, tokio::time::Instant::now()).unwrap());
+        cache.forget_values();
+        // The dropped key cannot fall back below what it held...
+        assert!(matches!(
+            resolve(&cache, 1, &BOUNDED).await,
+            Err(crate::PdpError::BelowRevision { .. })
+        ));
+        // ...and a key that was never cached is unaffected.
+        assert_eq!(
+            resolve(&cache, 2, &BOUNDED).await.unwrap().0.revision,
+            Revision::new(1)
+        );
     }
 }

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "libs/pbac",
     "libs/pbac-macros",
+    "libs/pbac-verify",
     "gears/pbac-runtime",
     "gears/accounts/accounts-sdk",
     "gears/accounts/accounts",
@@ -11,6 +12,7 @@ members = [
     "gears/chat/chat-sdk",
     "gears/chat/chat",
     "apps/pbac-demo",
+    "apps/pbac-check",
 ]
 
 [workspace.package]
@@ -36,6 +38,7 @@ schemars = { version = "1.2", features = ["derive"] }
 # --- this workspace ---
 pbac = { path = "libs/pbac" }
 pbac-macros = { path = "libs/pbac-macros" }
+pbac-verify = { path = "libs/pbac-verify" }
 pbac-runtime = { path = "gears/pbac-runtime" }
 accounts-sdk = { path = "gears/accounts/accounts-sdk" }
 accounts = { path = "gears/accounts/accounts" }

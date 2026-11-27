@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{PoisonError, RwLock};
 
-use accounts_sdk::{Role, TenantId, UserId, UserLockout, UserProfile};
+use accounts_sdk::{Role, TenantId, UserId, UserLockout, UserProfile, UserProfileV2};
 use pbac::{Revision, Versioned};
 
 use super::error::DomainError;
@@ -22,6 +22,16 @@ impl UserRecord {
             UserProfile {
                 tenant_id: self.tenant_id,
                 roles: self.roles.clone(),
+            },
+            self.revision,
+        )
+    }
+
+    pub fn profile_v2(&self) -> Versioned<UserProfileV2> {
+        Versioned::new(
+            UserProfileV2 {
+                tenant_id: self.tenant_id,
+                role_ids: self.roles.clone(),
             },
             self.revision,
         )

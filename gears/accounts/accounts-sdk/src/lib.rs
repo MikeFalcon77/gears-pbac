@@ -3,12 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-toolkit_gts::declare_gts_inventory!();
-
-pub mod gts;
-
-pub use gts::{OPEN_SESSION_DEFAULT, OpenSessionPolicyV1};
-
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -100,8 +94,11 @@ pub enum Role {
 ///
 /// Cacheable for 30s; the gear also invalidates on every change, so the bound only
 /// matters when an event is lost.
+///
+/// Published as `gts.cf.pbac._.fact.v1~cf.accounts._.user_profile.v1~`; other
+/// gears' policies reference it by that id, not by this type.
 #[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize, Fact)]
-#[fact(source = "accounts", name = "user_profile", key = UserId, max_staleness = "30s")]
+#[fact(id = "cf.accounts._.user_profile.v1", key = UserId, max_staleness = "30s")]
 pub struct UserProfile {
     /// Home tenant.
     pub tenant_id: TenantId,
@@ -109,10 +106,23 @@ pub struct UserProfile {
     pub roles: BTreeSet<Role>,
 }
 
+/// The second major of the profile: `roles` became `role_ids`. Removing a
+/// field is not a compatible revision, so it is a new GTS type
+/// (`…user_profile.v2~`), served next to v1 until no contract references
+/// v1 (types-registry refuses to delete it before that).
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize, Fact)]
+#[fact(id = "cf.accounts._.user_profile.v2", key = UserId, max_staleness = "30s")]
+pub struct UserProfileV2 {
+    /// Home tenant.
+    pub tenant_id: TenantId,
+    /// Roles in the home tenant.
+    pub role_ids: BTreeSet<Role>,
+}
+
 /// Whether a user is locked out. Security-critical, so never cached: every
 /// policy that reads it pays a live read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize, Fact)]
-#[fact(source = "accounts", name = "user_lockout", key = UserId, strong)]
+#[fact(id = "cf.accounts._.user_lockout.v1", key = UserId, strong)]
 pub struct UserLockout {
     /// Locked out.
     pub locked: bool,
@@ -145,15 +155,24 @@ impl SessionGuard {
 /// `pdp.check(ctx, &OpenSession).local()` does not compile.
 #[derive(Debug, Clone, Copy, Default, schemars::JsonSchema, Serialize, Policy)]
 #[policy(
-    contract = OpenSessionPolicyV1,
-    document = contract_document,
+    contract = "cf.accounts._.open_session.v1",
+    description = "May a subject open a chat session",
     guard = constrain_open_session,
     action = "open",
-    resource = "accounts.session"
+    resource = "accounts.session",
+    examples = "policies/open_session.examples.json"
 )]
-#[policy(fact(user: UserProfile = subject))]
-#[policy(fact(lockout: UserLockout = subject))]
+#[policy(fact(user = UserProfile, key = subject))]
+#[policy(fact(lockout = UserLockout, key = subject))]
 pub struct OpenSession;
+
+pbac::implementation! {
+    pub const OPEN_SESSION_DEFAULT =
+        "gts.cf.pbac._.policy.v1~cf.accounts._.open_session.v1~cf.accounts._.default.v1",
+    contract: "gts.cf.pbac._.policy.v1~cf.accounts._.open_session.v1~",
+    rego: include_str!("../policies/open_session.rego"),
+    tests: include_str!("../policies/open_session_test.rego"),
+}
 
 /// The `accounts` client. Every write returns the [`ConsistencyToken`] a
 /// later check passes to read that write back.
@@ -191,35 +210,15 @@ fn constrain_open_session(input: &serde_json::Value, decision: &mut pbac::Decisi
     }
 }
 
-fn contract_document() -> pbac::ContractDocument {
-    use serde_json::json;
-    let tenant = "00000000-0000-0000-0000-000000000001";
-    let profile = json!({"tenant_id":tenant,"roles":["developer"]});
-    let allow_input = json!({"subject":{"type":"user","id":"00000000-0000-0000-0000-000000000002","properties":{"tenant_id":tenant}},
-        "action":{"name":OpenSession::ACTION},"resource":{"type":OpenSession::RESOURCE_TYPE,"id":null,"properties":null},
-        "facts":{"user":profile,"lockout":{"locked":false}}});
-    let mut deny_input = allow_input.clone();
-    deny_input["facts"]["lockout"]["locked"] = json!(true);
-    let mut foreign = allow_input.clone();
-    foreign["facts"]["user"]["tenant_id"] = json!("00000000-0000-0000-0000-000000000003");
-    let mut no_role = allow_input.clone();
-    no_role["facts"]["user"]["roles"] = json!([]);
-    pbac::ContractDocument {
-        request: json!(schemars::schema_for!(OpenSession)),
-        facts: json!({"user":schemars::schema_for!(UserProfile),"lockout":schemars::schema_for!(UserLockout)}),
-        decision: json!(schemars::schema_for!(pbac::Decision)),
-        allow_input,
-        deny_inputs: vec![deny_input, foreign, no_role],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{OpenSession, Policy};
 
     #[test]
     fn locked_snapshot_vetoes_a_typed_permit() {
-        let mut input = OpenSession::contract_document().allow_input;
+        let mut input = pbac::gts::contract_spec::<OpenSession>().examples[0]
+            .input
+            .clone();
         input["facts"]["lockout"]["locked"] = serde_json::json!(true);
         let mut decision = pbac::Decision {
             allow: true,

@@ -1,0 +1,5 @@
+error: fact ids are major-only (`…v1`): publish a compatible change as a new revision of the same id, an incompatible one as a new major
+ --> tests/ui/fact_id_is_major_only.rs:5:13
+  |
+5 | #[fact(id = "cf.ui._.profile.v1.1", key = u32, max_staleness = "5s")]
+  |             ^^^^^^^^^^^^^^^^^^^^^^

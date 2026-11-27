@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use accounts_sdk::{UserId, UserLockout, UserProfile};
+use accounts_sdk::{UserId, UserLockout, UserProfile, UserProfileV2};
 use async_trait::async_trait;
 use pbac::{FactProvider, ProviderError, Requirement, Versioned};
 
@@ -46,6 +46,30 @@ impl FactProvider<UserProfile> for ProfileProvider {
         _requirement: &Requirement,
     ) -> Result<Vec<(UserId, Versioned<UserProfile>)>, ProviderError> {
         Ok(read(&self.store, self.latency, keys, UserRecord::profile).await)
+    }
+}
+
+/// Serves [`UserProfileV2`], the second major of the profile.
+#[toolkit::domain_model]
+pub struct ProfileV2Provider {
+    store: Arc<UserStore>,
+    latency: Duration,
+}
+
+impl ProfileV2Provider {
+    pub const fn new(store: Arc<UserStore>, latency: Duration) -> Self {
+        Self { store, latency }
+    }
+}
+
+#[async_trait]
+impl FactProvider<UserProfileV2> for ProfileV2Provider {
+    async fn fetch(
+        &self,
+        keys: &[UserId],
+        _requirement: &Requirement,
+    ) -> Result<Vec<(UserId, Versioned<UserProfileV2>)>, ProviderError> {
+        Ok(read(&self.store, self.latency, keys, UserRecord::profile_v2).await)
     }
 }
 

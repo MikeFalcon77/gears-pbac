@@ -1,0 +1,60 @@
+{
+  "$id": "gts://gts.cf.pbac._.fact.v1~cf.accounts._.user_profile.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.pbac._.fact.v1~"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Who a user is, for authorization: tenant and roles.\n\nCacheable for 30s; the gear also invalidates on every change, so the bound only\nmatters when an event is lost.\n\nPublished as `gts.cf.pbac._.fact.v1~cf.accounts._.user_profile.v1~`; other\ngears' policies reference it by that id, not by this type.",
+      "properties": {
+        "tenant_id": {
+          "description": "Home tenant.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "role_ids": {
+          "description": "Roles in the home tenant.",
+          "items": {
+            "description": "A role a user holds within their tenant.",
+            "oneOf": [
+              {
+                "const": "member",
+                "description": "Ordinary member.",
+                "type": "string"
+              },
+              {
+                "const": "developer",
+                "description": "Builds with the platform.",
+                "type": "string"
+              },
+              {
+                "const": "admin",
+                "description": "Administers the tenant.",
+                "type": "string"
+              }
+            ]
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "tenant_id",
+        "role_ids"
+      ],
+      "type": "object"
+    }
+  ],
+  "description": "user_profile",
+  "type": "object",
+  "x-gts-traits": {
+    "consistency": "30s",
+    "key": {
+      "description": "A user.",
+      "format": "uuid",
+      "type": "string"
+    }
+  }
+}

@@ -1,0 +1,5 @@
+error: fact `user` needs `key = subject | tenant | <field>`: where its key comes from
+ --> tests/ui/fact_needs_key.rs:7:15
+  |
+7 | #[policy(fact(user = "cf.accounts._.user_profile.v1"))]
+  |               ^^^^

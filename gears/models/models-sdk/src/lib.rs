@@ -4,19 +4,16 @@
 //! `UseModel` reads a fact of this gear (`models.model_card`) and one of the
 //! `accounts` gear (`accounts.user_profile`): a policy can combine facts of
 //! several owners, and each owner keeps its own freshness rules.
+//!
+//! The `accounts` fact is referenced by its GTS id, so this crate does not
+//! depend on `accounts-sdk`: a change to that fact is checked against this
+//! contract's implementations in types-registry, not by rebuilding this SDK.
 
 #![forbid(unsafe_code)]
-
-toolkit_gts::declare_gts_inventory!();
-
-pub mod gts;
-
-pub use gts::{USE_MODEL_DEFAULT, UseModelPolicyV1};
 
 use std::collections::BTreeSet;
 use std::fmt;
 
-use accounts_sdk::{Role, UserProfile};
 use pbac::{Fact, Policy, PolicyDecision};
 use serde::{Deserialize, Serialize};
 
@@ -55,14 +52,22 @@ pub enum ModelTier {
 /// Who may use a model and how much. Changes rarely: cacheable for 60s,
 /// and the whole catalog is pushed to the cache at startup.
 #[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize, Fact)]
-#[fact(source = "models", name = "model_card", key = ModelId, max_staleness = "60s")]
+#[fact(id = "cf.models._.model_card.v1", key = ModelId, max_staleness = "60s")]
 pub struct ModelCard {
     /// Tier.
     pub tier: ModelTier,
     /// Whether the model is serving at all.
     pub enabled: bool,
-    /// Roles allowed to call it.
-    pub allowed_roles: BTreeSet<Role>,
+    /// Account roles allowed to call it, as `accounts` spells them
+    /// (`member`, `developer`, `admin`).
+    pub allowed_roles: BTreeSet<String>,
+    /// Usage limits.
+    pub limits: ModelLimits,
+}
+
+/// Per-call limits of a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, schemars::JsonSchema, Serialize, Deserialize)]
+pub struct ModelLimits {
     /// Ceiling on output tokens per call.
     pub max_output_tokens: u32,
 }
@@ -73,16 +78,40 @@ pub struct ModelCard {
 /// hot path with `.local()`, which never does I/O.
 #[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema, Serialize, Policy)]
 #[policy(
-    contract = UseModelPolicyV1,
-    document = contract_document,
+    contract = "cf.models._.use_model.v1",
+    description = "May a subject call a model, and with how many output tokens",
     action = "use",
     resource = "models.model",
     decision = UseModelDecision,
+    examples = "policies/use_model.examples.json",
     local
 )]
-#[policy(fact(user: UserProfile = subject))]
-#[policy(fact(model: ModelCard = model_id))]
+#[policy(fact(user = "cf.accounts._.user_profile.v1", key = subject))]
+#[policy(fact(model = ModelCard, key = model_id))]
 pub struct UseModel {
+    /// The model.
+    #[policy(resource_id)]
+    pub model_id: ModelId,
+    /// Output tokens the caller asks for.
+    pub requested_tokens: u32,
+}
+
+/// [`UseModel`] against the second major of the accounts profile
+/// (`role_ids`). Both contracts run side by side while callers migrate; the
+/// operator pins an implementation for each.
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema, Serialize, Policy)]
+#[policy(
+    contract = "cf.models._.use_model.v2",
+    description = "May a subject call a model (accounts profile v2)",
+    action = "use",
+    resource = "models.model",
+    decision = UseModelDecision,
+    examples = "policies/use_model_v2.examples.json",
+    local
+)]
+#[policy(fact(user = "cf.accounts._.user_profile.v2", key = subject))]
+#[policy(fact(model = ModelCard, key = model_id))]
+pub struct UseModelV2 {
     /// The model.
     #[policy(resource_id)]
     pub model_id: ModelId,
@@ -138,25 +167,18 @@ impl TryFrom<DecisionFields> for UseModelDecision {
     }
 }
 
-fn contract_document() -> pbac::ContractDocument {
-    use serde_json::json;
-    let tenant = "00000000-0000-0000-0000-000000000001";
-    let profile = json!({"tenant_id":tenant,"roles":["developer"]});
-    let model = json!({"tier":"premium","enabled":true,"allowed_roles":["developer"],"max_output_tokens":8192});
-    let allow_input = json!({"subject":{"type":"user","id":"00000000-0000-0000-0000-000000000002","properties":{"tenant_id":tenant}},
-        "action":{"name":UseModel::ACTION},"resource":{"type":UseModel::RESOURCE_TYPE,"id":"pro","properties":{"model_id":"pro","requested_tokens":128}},
-        "facts":{"user":profile,"model":model}});
-    let mut deny_input = allow_input.clone();
-    deny_input["facts"]["model"]["enabled"] = json!(false);
-    let mut foreign = allow_input.clone();
-    foreign["facts"]["user"]["tenant_id"] = json!("00000000-0000-0000-0000-000000000003");
-    let mut no_role = allow_input.clone();
-    no_role["facts"]["user"]["roles"] = json!([]);
-    pbac::ContractDocument {
-        request: json!(schemars::schema_for!(UseModel)),
-        facts: json!({"user":schemars::schema_for!(UserProfile),"model":schemars::schema_for!(ModelCard)}),
-        decision: json!(schemars::schema_for!(UseModelDecision)),
-        allow_input,
-        deny_inputs: vec![deny_input, foreign, no_role],
-    }
+pbac::implementation! {
+    pub const USE_MODEL_DEFAULT =
+        "gts.cf.pbac._.policy.v1~cf.models._.use_model.v1~cf.models._.default.v1",
+    contract: "gts.cf.pbac._.policy.v1~cf.models._.use_model.v1~",
+    rego: include_str!("../policies/use_model.rego"),
+    tests: include_str!("../policies/use_model_test.rego"),
+}
+
+pbac::implementation! {
+    pub const USE_MODEL_V2_DEFAULT =
+        "gts.cf.pbac._.policy.v1~cf.models._.use_model.v2~cf.models._.default.v1",
+    contract: "gts.cf.pbac._.policy.v1~cf.models._.use_model.v2~",
+    rego: include_str!("../policies/use_model_v2.rego"),
+    tests: include_str!("../policies/use_model_v2_test.rego"),
 }

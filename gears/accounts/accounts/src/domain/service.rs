@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use accounts_sdk::{Role, SOURCE, UserId, UserProfile};
+use accounts_sdk::{Role, SOURCE, UserId, UserProfile, UserProfileV2};
 use pbac::{ConsistencyToken, FactSink};
 
 use super::error::DomainError;
@@ -12,6 +12,7 @@ use super::store::{UserRecord, UserStore};
 pub struct AccountsService {
     store: Arc<UserStore>,
     profiles: FactSink<UserProfile>,
+    profiles_v2: FactSink<UserProfileV2>,
     event_delay: Duration,
     pending: Arc<tokio::sync::Semaphore>,
 }
@@ -20,11 +21,13 @@ impl AccountsService {
     pub fn new(
         store: Arc<UserStore>,
         profiles: FactSink<UserProfile>,
+        profiles_v2: FactSink<UserProfileV2>,
         event_delay: Duration,
     ) -> Self {
         Self {
             store,
             profiles,
+            profiles_v2,
             event_delay,
             pending: Arc::new(tokio::sync::Semaphore::new(256)),
         }
@@ -71,18 +74,21 @@ impl AccountsService {
         let token = ConsistencyToken::of(SOURCE, revision);
         if self.event_delay.is_zero() {
             self.profiles.invalidate_at(user, revision);
+            self.profiles_v2.invalidate_at(user, revision);
         } else {
             // An asynchronous bus: the write is visible at the source now,
             // in caches only later. The token covers the gap.
             let Ok(permit) = self.pending.clone().try_acquire_owned() else {
                 self.profiles.invalidate_at(user, revision);
+                self.profiles_v2.invalidate_at(user, revision);
                 return token;
             };
-            let sink = self.profiles.clone();
+            let (v1, v2) = (self.profiles.clone(), self.profiles_v2.clone());
             let delay = self.event_delay;
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
-                sink.invalidate_at(user, revision);
+                v1.invalidate_at(user, revision);
+                v2.invalidate_at(user, revision);
                 drop(permit);
             });
         }

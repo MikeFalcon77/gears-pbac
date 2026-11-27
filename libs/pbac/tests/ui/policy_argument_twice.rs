@@ -2,8 +2,8 @@
 use pbac::Policy;
 use serde::Serialize;
 
-#[derive(Serialize, Policy)]
-#[policy(contract = "gts.cf.pbac._.policy.v1~cf.ui._.twice.v1~", action = "a", resource = "r")]
+#[derive(Serialize, schemars::JsonSchema, Policy)]
+#[policy(contract = "cf.ui._.twice.v1", action = "a", resource = "r", examples = "tests/ui/examples.json")]
 #[policy(action = "b")]
 struct Twice;
 

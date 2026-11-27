@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gts::{GtsId, GtsIdPattern};
-use pbac::gts::POLICY_BASE_TYPE;
+use pbac::gts::{FACT_BASE_TYPE, POLICY_BASE_TYPE};
+use pbac::verify::Catalog;
 use pbac::{Implementation, PolicyRuntime, Prepared};
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -34,6 +35,8 @@ const PAGE: u32 = 100;
 struct PolicyDocument {
     rego: String,
     entrypoint: String,
+    #[serde(default)]
+    tests: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +72,30 @@ struct Known {
     /// Most recent candidate that passed SDK admission.
     good: Option<Good>,
     rejected: Option<Rejection>,
+    /// The refused version, kept to try again after a schema change (a fact
+    /// revision may add the field it reads).
+    candidate: Option<Implementation>,
+}
+
+/// Why an implementation that was admitted fails its checks now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Degradation {
+    /// Every blocking finding.
+    pub reason: String,
+    /// When it was first observed.
+    pub since: std::time::SystemTime,
+}
+
+/// Status of what one contract enforces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractHealth {
+    /// Contract (GTS type id).
+    pub contract: String,
+    /// Active implementation.
+    pub implementation: String,
+    /// Set while the active implementation fails its checks against the
+    /// current fact schemas (`degraded`); `None` is `ok`.
+    pub degraded: Option<Degradation>,
 }
 
 /// A version of an implementation the runtime refused to activate.
@@ -106,13 +133,18 @@ pub struct SyncReport {
     pub activated: u32,
     /// Notices skipped as already processed.
     pub duplicate: u32,
+    /// Implementations checked again because a fact or contract they
+    /// depend on changed.
+    pub reverified: u32,
+    /// Of those, the ones that now fail (`degraded`).
+    pub degraded: u32,
 }
 
 impl SyncReport {
     /// Whether anything was compiled, refused, removed or (de)activated.
     #[must_use]
     pub const fn changed_anything(&self) -> bool {
-        self.applied + self.rejected + self.removed + self.activated > 0
+        self.applied + self.rejected + self.removed + self.activated + self.reverified > 0
     }
 }
 
@@ -120,14 +152,16 @@ impl fmt::Display for SyncReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "applied={} unchanged={} recompile_skipped={} rejected={} removed={} activated={} duplicate={}",
+            "applied={} unchanged={} recompile_skipped={} rejected={} removed={} activated={} duplicate={} reverified={} degraded={}",
             self.applied,
             self.unchanged,
             self.recompile_skipped,
             self.rejected,
             self.removed,
             self.activated,
-            self.duplicate
+            self.duplicate,
+            self.reverified,
+            self.degraded
         )
     }
 }
@@ -143,6 +177,15 @@ pub struct SyncStats {
     pub notices: u64,
     /// Notices skipped as duplicates by stream position.
     pub duplicate_notices: u64,
+    /// Fact or contract schema changes applied.
+    pub schema_changes: u64,
+    /// Implementations checked again after a schema change.
+    pub reverifications: u64,
+    /// Re-checks that failed (an implementation became `degraded`).
+    pub degradations: u64,
+    /// Registry contract changes refused because a linked contract no longer
+    /// matches them (the previous definitions stay in use).
+    pub schema_mismatches: u64,
 }
 
 #[derive(Default)]
@@ -151,6 +194,10 @@ struct Counters {
     refreshes: AtomicU64,
     notices: AtomicU64,
     duplicate_notices: AtomicU64,
+    schema_changes: AtomicU64,
+    reverifications: AtomicU64,
+    degradations: AtomicU64,
+    schema_mismatches: AtomicU64,
 }
 
 /// Why a sync operation failed. The state and the active implementations
@@ -200,6 +247,15 @@ pub struct PolicySync {
     admin: Arc<pbac::PolicyAdmin>,
     manifest: std::path::PathBuf,
     last_rejection: std::sync::RwLock<Option<ActivationFailure>>,
+    /// `degraded` status by executable digest: what is enforced, whether it
+    /// came from a registry candidate or an operator snapshot.
+    degraded: std::sync::Mutex<HashMap<String, Degradation>>,
+    /// Registry schemas a running process refused (a linked contract no
+    /// longer matches); cleared once the registry's schemas are installed.
+    schema_mismatch: std::sync::RwLock<Option<ActivationFailure>>,
+    /// Set after the first successful sync; from then on a registry contract
+    /// that no longer matches the binary is refused without stopping sync.
+    started: std::sync::atomic::AtomicBool,
     timeout: Duration,
     state: Mutex<HashMap<String, Known>>,
     positions: PositionStore,
@@ -248,6 +304,9 @@ impl PolicySync {
             admin,
             manifest,
             last_rejection: std::sync::RwLock::default(),
+            degraded: std::sync::Mutex::default(),
+            schema_mismatch: std::sync::RwLock::default(),
+            started: std::sync::atomic::AtomicBool::new(false),
             timeout,
             state: Mutex::new(HashMap::new()),
             positions: PositionStore::default(),
@@ -264,7 +323,34 @@ impl PolicySync {
             refreshes: load(&self.counters.refreshes),
             notices: load(&self.counters.notices),
             duplicate_notices: load(&self.counters.duplicate_notices),
+            schema_changes: load(&self.counters.schema_changes),
+            reverifications: load(&self.counters.reverifications),
+            degradations: load(&self.counters.degradations),
+            schema_mismatches: load(&self.counters.schema_mismatches),
         }
+    }
+
+    /// What every contract enforces and whether it is `degraded`, sorted by
+    /// contract.
+    pub async fn health(&self) -> Vec<ContractHealth> {
+        let _state = self.state.lock().await;
+        let degraded = self
+            .degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.runtime
+            .active()
+            .into_iter()
+            .map(|active| {
+                let degraded = degraded.get(&active.digest).cloned();
+                ContractHealth {
+                    contract: active.contract.to_owned(),
+                    implementation: active.implementation,
+                    degraded,
+                }
+            })
+            .collect()
     }
 
     /// Versions currently refused, sorted by instance.
@@ -290,6 +376,7 @@ impl PolicySync {
         // instance that this (older) listing would then drop as gone.
         let mut state = self.state.lock().await;
         let manifest = self.load_manifest().await?;
+        let catalog = self.load_catalog(read == Read::Fresh).await?;
         let ids = self.list_ids().await?;
         let mut lookups = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(BATCH) {
@@ -297,6 +384,7 @@ impl PolicySync {
         }
 
         let mut report = SyncReport::default();
+        self.apply_catalog(&mut state, catalog, &mut report)?;
         self.apply_all(&mut state, lookups, &mut report);
         let listed: HashSet<&str> = ids.iter().map(String::as_str).collect();
         let gone: Vec<String> = state
@@ -334,6 +422,24 @@ impl PolicySync {
         Ok(report)
     }
 
+    /// Re-reads the fact and contract types (fresh) and checks the known
+    /// implementations that depend on what changed.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError`] if the registry cannot be read or a linked contract no
+    /// longer matches its registry definition; nothing changes then.
+    pub async fn refresh_schemas(&self) -> Result<SyncReport, SyncError> {
+        bump(&self.counters.refreshes);
+        let mut state = self.state.lock().await;
+        let manifest = self.load_manifest().await?;
+        let catalog = self.load_catalog(true).await?;
+        let mut report = SyncReport::default();
+        self.apply_catalog(&mut state, catalog, &mut report)?;
+        self.select(&state, &mut report, &manifest)?;
+        Ok(report)
+    }
+
     /// Processes one change notice.
     ///
     /// # Errors
@@ -367,6 +473,7 @@ impl PolicySync {
             valid
         });
         let report = match (target, gap) {
+            (Some(ty), false) if ty.ends_with('~') => self.refresh_schemas().await?,
             (Some(instance), false) => self.refresh(instance).await?,
             _ => self.reconcile(Read::Fresh).await?,
         };
@@ -397,14 +504,19 @@ impl PolicySync {
     }
 
     async fn list_ids(&self) -> Result<Vec<String>, SyncError> {
-        let pattern_text = format!("{POLICY_BASE_TYPE}*");
+        self.list(POLICY_BASE_TYPE, EntityKind::Instance).await
+    }
+
+    /// Ids of active entities of `kind` under `base`.
+    async fn list(&self, base: &str, kind: EntityKind) -> Result<Vec<String>, SyncError> {
+        let pattern_text = format!("{base}*");
         let pattern = GtsIdPattern::try_new(&pattern_text).map_err(|e| SyncError::InvalidId {
             id: pattern_text.clone(),
             message: e.to_string(),
         })?;
         let ctx = PlatformSecurityContext::outbound_marker();
         let mut request = ListEntitiesRequest::matching(pattern)
-            .with_kind(EntityKind::Instance)
+            .with_kind(kind)
             .with_limit(PAGE);
         let mut ids = Vec::new();
         loop {
@@ -420,6 +532,198 @@ impl PolicySync {
             match page.next {
                 Some(cursor) => request = request.with_cursor(cursor),
                 None => return Ok(ids),
+            }
+        }
+    }
+
+    /// Every fact and contract type in the registry, as a [`Catalog`].
+    async fn load_catalog(&self, fresh: bool) -> Result<Catalog, SyncError> {
+        let mut ids = self.list(FACT_BASE_TYPE, EntityKind::TypeSchema).await?;
+        ids.extend(self.list(POLICY_BASE_TYPE, EntityKind::TypeSchema).await?);
+        let empty = HashMap::new();
+        let mut catalog = Catalog::default();
+        for chunk in ids.chunks(BATCH) {
+            for (id, lookup) in self.read(&empty, chunk, fresh).await? {
+                let EntityLookup::Found { entity, .. } = lookup else {
+                    continue;
+                };
+                let Some(content) = entity.content else {
+                    continue;
+                };
+                // A malformed type cannot be used; the contracts that
+                // reference it fail their checks instead of the whole sync.
+                if let Err(error) = catalog.insert(&id, &content) {
+                    tracing::warn!(%error, "registry type is not a valid PBAC fact or contract");
+                }
+            }
+        }
+        Ok(catalog)
+    }
+
+    /// Installs `catalog` if it differs from the current one, and checks
+    /// again every known implementation of a contract that changed or that
+    /// reads a fact that changed.
+    fn apply_catalog(
+        &self,
+        state: &mut HashMap<String, Known>,
+        catalog: Catalog,
+        report: &mut SyncReport,
+    ) -> Result<(), SyncError> {
+        let old = self.runtime.catalog();
+        if old.facts == catalog.facts && old.contracts == catalog.contracts {
+            return Ok(());
+        }
+        let affected = affected_contracts(&old, &catalog);
+        let warnings = match self.admin.install_catalog(catalog) {
+            Ok(warnings) => warnings,
+            Err(error) if self.started.load(Ordering::Acquire) => {
+                // A running process keeps the definitions it verified against
+                // and goes on applying everything else.
+                bump(&self.counters.schema_mismatches);
+                tracing::error!(%error, "registry schemas refused; the previous ones stay in use");
+                *self
+                    .schema_mismatch
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ActivationFailure {
+                    observed_at: std::time::SystemTime::now(),
+                    reason: error.to_string(),
+                });
+                return Ok(());
+            }
+            Err(error) => return Err(SyncError::Activation(error.to_string())),
+        };
+        *self
+            .schema_mismatch
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let catalog = self.runtime.catalog();
+        for warning in warnings {
+            tracing::warn!(%warning, "linked contracts and facts vs registry");
+        }
+        bump(&self.counters.schema_changes);
+
+        self.recheck_all(state, &affected, &catalog, report);
+        self.retry_rejected(state, report);
+        Ok(())
+    }
+
+    /// Re-checks every known candidate and every snapshot-backed active
+    /// implementation of the `affected` contracts.
+    fn recheck_all(
+        &self,
+        state: &mut HashMap<String, Known>,
+        affected: &BTreeSet<String>,
+        catalog: &Catalog,
+        report: &mut SyncReport,
+    ) {
+        // What is enforced from an operator snapshot is not a known `good`.
+        let from_snapshot: Vec<Arc<Prepared>> = self
+            .runtime
+            .active()
+            .iter()
+            .filter(|a| affected.contains(a.contract))
+            .filter_map(|a| self.runtime.active_prepared(a.contract))
+            .filter(|p| {
+                !state
+                    .values()
+                    .any(|k| k.good.as_ref().is_some_and(|g| Arc::ptr_eq(&g.prepared, p)))
+            })
+            .collect();
+        for known in state.values_mut() {
+            if !affected.contains(&known.contract) {
+                continue;
+            }
+            if let Some(good) = known.good.as_mut() {
+                good.prepared = self.recheck(&good.prepared, catalog, report);
+            }
+        }
+        if !from_snapshot.is_empty() {
+            let mut active: Vec<Arc<Prepared>> = self
+                .runtime
+                .active()
+                .iter()
+                .filter_map(|a| self.runtime.active_prepared(a.contract))
+                .collect();
+            for old in &from_snapshot {
+                let new = self.recheck(old, catalog, report);
+                for slot in &mut active {
+                    if Arc::ptr_eq(slot, old) {
+                        *slot = Arc::clone(&new);
+                    }
+                }
+            }
+            self.admin.commit(active);
+        }
+    }
+
+    /// V1–V6 for `prepared` against `catalog`. Either way the result reads
+    /// its facts as the new catalog says; a failure marks it `degraded`.
+    fn recheck(
+        &self,
+        prepared: &Arc<Prepared>,
+        catalog: &Catalog,
+        report: &mut SyncReport,
+    ) -> Arc<Prepared> {
+        bump(&self.counters.reverifications);
+        report.reverified += 1;
+        let mut degraded = self
+            .degraded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.runtime.reverify(prepared, catalog) {
+            Ok(checked) => {
+                degraded.remove(checked.digest());
+                Arc::new(checked)
+            }
+            Err(error) => {
+                bump(&self.counters.degradations);
+                report.degraded += 1;
+                let reason = error.to_string();
+                tracing::error!(
+                    implementation = prepared.implementation(),
+                    %reason,
+                    "a fact or contract change breaks this implementation; it stays enforced (allow-list, fails closed) and is degraded"
+                );
+                if degraded
+                    .get(prepared.digest())
+                    .is_none_or(|d| d.reason != reason)
+                {
+                    degraded.insert(
+                        prepared.digest().to_owned(),
+                        Degradation {
+                            reason,
+                            since: std::time::SystemTime::now(),
+                        },
+                    );
+                }
+                Arc::new(self.runtime.replan(prepared, catalog))
+            }
+        }
+    }
+
+    /// Tries refused candidates again after a schema change.
+    fn retry_rejected(&self, state: &mut HashMap<String, Known>, report: &mut SyncReport) {
+        for (id, known) in state.iter_mut() {
+            let Some(candidate) = known.candidate.clone() else {
+                continue;
+            };
+            match self.runtime.prepare(&known.contract, &candidate) {
+                Ok(prepared) => {
+                    known.good = Some(Good {
+                        prepared: Arc::new(prepared),
+                        rego: candidate.rego,
+                        entrypoint: candidate.entrypoint,
+                    });
+                    known.rejected = None;
+                    known.candidate = None;
+                    report.applied += 1;
+                }
+                Err(e) => {
+                    if let Some(rejection) = known.rejected.as_mut() {
+                        rejection.reason = e.to_string();
+                    }
+                    tracing::debug!(instance = id.as_str(), "refused candidate still refused");
+                }
             }
         }
     }
@@ -499,9 +803,9 @@ impl PolicySync {
         let known = state.entry(id.to_owned()).or_insert_with(|| Known {
             contract: contract.clone(),
             etag: etag.clone(),
-
             good: None,
             rejected: None,
+            candidate: None,
         });
         known.etag = etag;
         if !linked {
@@ -533,6 +837,7 @@ impl PolicySync {
         {
             good.prepared = Arc::new(good.prepared.with_version(version));
             known.rejected = None;
+            known.candidate = None;
             report.recompile_skipped += 1;
             return;
         }
@@ -542,6 +847,7 @@ impl PolicySync {
             version,
             rego: document.rego,
             entrypoint: document.entrypoint,
+            tests: document.tests,
         };
         match self.runtime.prepare(&contract, &implementation) {
             Ok(prepared) => {
@@ -551,10 +857,25 @@ impl PolicySync {
                     entrypoint: implementation.entrypoint,
                 });
                 known.rejected = None;
+                known.candidate = None;
                 report.applied += 1;
             }
-            Err(e) => reject(known, id, version, e.to_string(), report),
+            Err(e) => {
+                reject(known, id, version, e.to_string(), report);
+                known.candidate = Some(implementation);
+            }
         }
+    }
+
+    /// Registry fact and contract types this running process refused
+    /// because a linked contract no longer matches them; the previous ones
+    /// stay in use until the registry or the binary is fixed.
+    #[must_use]
+    pub fn schema_mismatch(&self) -> Option<ActivationFailure> {
+        self.schema_mismatch
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Last failed attempt to activate the operator manifest.
@@ -583,6 +904,12 @@ impl PolicySync {
             });
         }
         let selected = result?;
+        // A new plan of the same implementation is a different object.
+        let replaced = selected.iter().any(|p| {
+            self.runtime
+                .active_prepared(p.contract())
+                .is_none_or(|active| !Arc::ptr_eq(&active, p))
+        });
         let active = self.runtime.active();
         report.activated = selected
             .iter()
@@ -597,9 +924,10 @@ impl PolicySync {
             .count()
             .try_into()
             .unwrap_or(u32::MAX);
-        if report.activated > 0 {
+        if replaced {
             self.admin.commit(selected);
         }
+        self.started.store(true, Ordering::Release);
         *self
             .last_rejection
             .write()
@@ -690,6 +1018,7 @@ impl PolicySync {
                     version: snapshot.resource_version,
                     entrypoint: snapshot.entrypoint.clone(),
                     rego: snapshot.rego.clone(),
+                    tests: None,
                 };
                 self.runtime
                     .prepare(contract, &saved)
@@ -702,8 +1031,28 @@ impl PolicySync {
     }
 }
 
+/// Contracts that changed, or that read a fact that changed.
+fn affected_contracts(old: &Catalog, new: &Catalog) -> BTreeSet<String> {
+    let changed_facts: BTreeSet<&String> = old
+        .facts
+        .iter()
+        .filter(|(id, spec)| new.facts.get(*id) != Some(spec))
+        .map(|(id, _)| id)
+        .chain(new.facts.keys().filter(|id| !old.facts.contains_key(*id)))
+        .collect();
+    new.contracts
+        .values()
+        .filter(|c| {
+            old.contracts.get(&c.id) != Some(c)
+                || c.facts.iter().any(|f| changed_facts.contains(&f.fact))
+        })
+        .map(|c| c.id.clone())
+        .collect()
+}
+
 fn reject(known: &mut Known, id: &str, version: u64, reason: String, report: &mut SyncReport) {
     tracing::warn!(instance = id, version, %reason, "policy implementation rejected; last good version stays");
+    known.candidate = None;
     known.rejected = Some(Rejection {
         instance: id.to_owned(),
         version,

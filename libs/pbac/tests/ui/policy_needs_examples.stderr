@@ -1,0 +1,5 @@
+error: `#[policy(...)]` needs `examples = "policies/<name>.examples.json"`
+ --> tests/ui/policy_needs_examples.rs:4:8
+  |
+4 | struct MissingExamples;
+  |        ^^^^^^^^^^^^^^^
